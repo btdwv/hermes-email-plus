@@ -1,4 +1,4 @@
-# email-cron-subject
+# email-plus
 
 给 Hermes 的定时任务邮件设置真正的邮件标题和状态图标，支持 Agent 主动发信时自定义标题与版式；外发正文用模板渲染成 HTML，网址和 `hermes://` 深链直接可点。收信、回复、授权、附件和 TLS 全部沿用内置 Email 平台适配器。
 
@@ -23,7 +23,7 @@
 4. 以上都没有时回落到内置行为。
 
 模板占位符：`{name}` 任务名、`{id}` 任务编号、`{date}` 当天日期（Hermes 时区的 `YYYY-MM-DD`）、`{icon}` 状态图标。自定义模板没写 `{icon}` 时，图标自动加在标题最前面；没有状态（非定时邮件）时 `{icon}` 为空。
-全局模板改法：`config.yaml` 的 `plugins.entries.email-cron-subject.settings.subject_template`。
+全局模板改法：`config.yaml` 的 `plugins.entries.email-plus.settings.subject_template`。
 
 ## 正文模板
 
@@ -32,7 +32,7 @@
 - 模板语法：Jinja2（沙箱 + 自动转义）；正文先转 Markdown 再经白名单消毒和内联样式注入，只有白名单标签和 `http`/`https`/`mailto`/`hermes` 链接能留下。
 - 可用变量：`content`（正文 HTML）、`content_text`、`subject`、`title`（任务成功/任务失败/通知）、`status`、`icon`、`job_name`/`name`、`job_id`、`date`、`datetime`、`time`、`template_name`。
 - 定时邮件的页头、页脚（`Cronjob Response:` 与「To stop or manage this job」）不进 HTML 正文，由模板展示任务名与时间；纯文本版保持原样。
-- 插件设置项（都在 `plugins.entries.email-cron-subject.settings` 下）：`subject_template`、`template`（全局默认模板名）、`template_dir`（额外模板目录）。
+- 插件设置项（都在 `plugins.entries.email-plus.settings` 下）：`subject_template`、`template`（全局默认模板名）、`template_dir`（额外模板目录）。
 - 作者指南与预览脚本：技能 `email-templates`。
 
 ## 兼容性自检与自动回退
@@ -45,24 +45,24 @@
 
 ## 安装
 
-目录插件，放在 `$HERMES_HOME/plugins/email-cron-subject/`，在 `plugins.enabled` 中启用：
+目录插件，放在 `$HERMES_HOME/plugins/email-plus/`，在 `plugins.enabled` 中启用：
 
 ```sh
-HERMES_HOME=/opt/data /opt/hermes/bin/hermes plugins enable email-cron-subject --no-allow-tool-override
+HERMES_HOME=/opt/data /opt/hermes/bin/hermes plugins enable email-plus --no-allow-tool-override
 ```
 
 启用后网关会自动重载插件并重启 `email` 平台适配器。停用即恢复内置行为：
 
 ```sh
-HERMES_HOME=/opt/data /opt/hermes/bin/hermes plugins disable email-cron-subject
+HERMES_HOME=/opt/data /opt/hermes/bin/hermes plugins disable email-plus
 ```
 
 ## 验证
 
 ```sh
 cd /opt/hermes && HERMES_HOME=/opt/data /opt/hermes/.venv/bin/python \
-  /opt/data/plugins/email-cron-subject/tests/test_email_cron_subject.py
-HERMES_HOME=/opt/data /opt/hermes/bin/hermes plugins doctor /opt/data/plugins/email-cron-subject
+  /opt/data/plugins/email-plus/tests/test_email_plus.py
+HERMES_HOME=/opt/data /opt/hermes/bin/hermes plugins doctor /opt/data/plugins/email-plus
 ```
 
 单元测试覆盖：任务编号取标题、正文首行回落、非定时邮件不变、任务级标题覆盖、模板占位符、换行清理、中文标题编码、注册字段保留、独立发送路径、主题标记（两路发送）、模板标记与任务模板字段、状态识别与状态图标、HTML 正文渲染与链接化、Markdown 表格代码与消毒、模板变量、坏模板回退、纯文本+HTML 双版本 MIME、附件沿用标题并线程归组、附件 MIME 类型与中文文件名、最近主题缓存仅限定时媒体、图片附件、独立发送带附件、自检、自检失败回退与告警、告警去重、插件设置传递。

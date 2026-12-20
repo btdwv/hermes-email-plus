@@ -16,7 +16,7 @@ def register(ctx) -> None:
         adapter.register(ctx)
     except Exception as exc:
         detail = f"plugin load failed: {type(exc).__name__}: {exc}"
-        logger.exception("[EmailCronSubject] %s; leaving the bundled email adapter", detail)
+        logger.exception("[EmailPlus] %s; leaving the bundled email adapter", detail)
         if notify is not None:
             try:
                 notify.notify_failure(detail)

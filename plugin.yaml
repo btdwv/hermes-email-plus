@@ -1,7 +1,7 @@
-name: email-cron-subject
-label: Email Cron Subject
+name: email-plus
+label: Email Plus
 kind: platform
-version: 0.3.0
+version: 0.4.0
 description: >
   Override the bundled Email gateway adapter so outbound mail gets real
   Subject headers (per-job subjects, [[subject: ...]] markers, status icons

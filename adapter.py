@@ -2,7 +2,7 @@
 
 Subject seams:
 
-* ``EmailCronSubjectAdapter.send()`` resolves a cron delivery (metadata job_id,
+* ``EmailPlusAdapter.send()`` resolves a cron delivery (metadata job_id,
   or a ``Cronjob Response: <name>`` body header) to a real subject and sends a
   fresh top-level message (no ``Re:`` prefix, no In-Reply-To/References).
 * ``standalone_send()`` does the same for out-of-process cron delivery.
@@ -11,7 +11,7 @@ Subject seams:
 
 Subject resolution order (per cron delivery):
   1. the job's own ``email_subject`` field in the cron job store, if set;
-  2. the configured template (``plugins.entries.email-cron-subject.settings.subject_template``,
+  2. the configured template (``plugins.entries.email-plus.settings.subject_template``,
      default ``[Hermes] {icon} {name}``). Placeholders: ``{name}``, ``{id}``,
      ``{date}``, ``{icon}``.
 
@@ -67,14 +67,14 @@ def _load_template_module():
         pass
     try:
         path = Path(__file__).with_name("template.py")
-        spec = _importlib_util.spec_from_file_location("email_cron_subject_template", path)
+        spec = _importlib_util.spec_from_file_location("email_plus_template", path)
         if spec is None or spec.loader is None:
             return None
         module = _importlib_util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return module
     except Exception:
-        logger.warning("[EmailCronSubject] template module unavailable; using inline renderer",
+        logger.warning("[EmailPlus] template module unavailable; using inline renderer",
                        exc_info=True)
         return None
 
@@ -188,7 +188,7 @@ def render_body_html(body: str, ctx: Optional[dict] = None) -> str:
                 fallback=render_html_body,
             )
         except Exception:
-            logger.warning("[EmailCronSubject] template render failed; using inline renderer",
+            logger.warning("[EmailPlus] template render failed; using inline renderer",
                            exc_info=True)
     return render_html_body(body)
 
@@ -357,7 +357,7 @@ def _run_with_subject(subject: Optional[str], fn, *args, parent_msg_id: Optional
             _RENDER_TLS.ctx = previous_ctx
 
 
-class EmailCronSubjectAdapter(email_base.EmailAdapter):
+class EmailPlusAdapter(email_base.EmailAdapter):
     """Bundled Email adapter; cron deliveries get their job-derived Subject."""
 
     def __init__(self, config, subject_template: str = DEFAULT_SUBJECT_TEMPLATE,
@@ -470,7 +470,7 @@ class EmailCronSubjectAdapter(email_base.EmailAdapter):
         if not subject:
             return await self._run_plain_send(chat_id, body, reply_to, ctx)
         job_id = ctx.get("job_id") or str((metadata or {}).get("job_id") or "")
-        logger.info("[EmailCronSubject] outbound subject=%r status=%s job_id=%s",
+        logger.info("[EmailPlus] outbound subject=%r status=%s job_id=%s",
                     subject, ctx.get("status"), job_id or "-")
 
         def _send():
@@ -540,7 +540,7 @@ class EmailCronSubjectAdapter(email_base.EmailAdapter):
             return await super().send_document(chat_id, file_path, caption=caption, file_name=file_name,
                                                reply_to=reply_to, metadata=metadata, **kwargs)
         subject = ctx.get("subject") or None
-        logger.info("[EmailCronSubject] attachment subject=%r file=%s",
+        logger.info("[EmailPlus] attachment subject=%r file=%s",
                     subject or "-", Path(file_path).name)
 
         def _send():
@@ -586,7 +586,7 @@ class EmailCronSubjectAdapter(email_base.EmailAdapter):
                                      chat_id, body, local_paths, parent_msg_id=parent_id,
                                      render_ctx=ctx)
 
-        logger.info("[EmailCronSubject] images subject=%r count=%d",
+        logger.info("[EmailPlus] images subject=%r count=%d",
                     subject or "-", len(local_paths))
         return await self._run_send(_send, (), "[Email] Multi-image send failed: %s")
 
@@ -602,7 +602,7 @@ def _attachable_paths(media_files) -> list[Path]:
         if path.exists():
             paths.append(path)
         else:
-            logger.warning("[EmailCronSubject] skipping missing attachment %s", raw)
+            logger.warning("[EmailPlus] skipping missing attachment %s", raw)
     return paths
 
 
@@ -667,7 +667,7 @@ def _make_standalone_send(template: str, default_template: str = "", template_di
                     server.quit()
                 except Exception:
                     server.close()
-            logger.info("[EmailCronSubject] standalone mail subject=%r status=%s attachments=%d",
+            logger.info("[EmailPlus] standalone mail subject=%r status=%s attachments=%d",
                         subject, ctx.get("status"), len(attachments))
             return {"success": True, "platform": "email", "chat_id": chat_id}
         except Exception as exc:
@@ -693,7 +693,7 @@ def _alert(detail: str) -> None:
         from . import notify
         notify.notify_failure(detail)
     except Exception:
-        logger.exception("[EmailCronSubject] failed to send compatibility alert")
+        logger.exception("[EmailPlus] failed to send compatibility alert")
 
 
 def _mark_ok() -> None:
@@ -744,7 +744,7 @@ async def _probe_async(template: str) -> bool:
         "smtp_host": "smtp.example.invalid",
         "imap_host": "imap.example.invalid",
     })
-    adapter = EmailCronSubjectAdapter(config, subject_template=template)
+    adapter = EmailPlusAdapter(config, subject_template=template)
     captured = []
     adapter._smtp_send = lambda msg: captured.append(msg)
 
@@ -768,7 +768,7 @@ async def _probe_async(template: str) -> bool:
     # Attachment follow-up: must reuse the cron subject and thread under the text mail.
     import os as _os
     import tempfile as _tempfile
-    fd, tmp_path = _tempfile.mkstemp(prefix="ecs-probe-", suffix=".txt")
+    fd, tmp_path = _tempfile.mkstemp(prefix="email-plus-probe-", suffix=".txt")
     _os.close(fd)
     try:
         Path(tmp_path).write_text("probe attachment", encoding="utf-8")
@@ -831,7 +831,7 @@ def _run_probe(coro_factory, timeout: float = 15.0) -> tuple[bool, str]:
         except Exception as exc:  # probe reports, never raises into plugin loading
             outcome["detail"] = f"{type(exc).__name__}: {exc}"
 
-    thread = threading.Thread(target=_worker, name="email-cron-subject-compat", daemon=True)
+    thread = threading.Thread(target=_worker, name="email-plus-compat", daemon=True)
     thread.start()
     thread.join(timeout)
     if thread.is_alive():
@@ -875,14 +875,14 @@ def register(ctx) -> None:
     template_dir = _read_setting(ctx, "template_dir", "")
     ok, detail = self_check(template)
     if not ok:
-        logger.error("[EmailCronSubject] compatibility self-check failed (%s); "
+        logger.error("[EmailPlus] compatibility self-check failed (%s); "
                      "keeping the bundled email adapter", detail)
         _alert(detail)
         return
     standalone_send = _make_standalone_send(template, default_template, template_dir)
 
     def adapter_factory(config):
-        return EmailCronSubjectAdapter(config, subject_template=template,
+        return EmailPlusAdapter(config, subject_template=template,
                                        default_template=default_template,
                                        template_dir=template_dir)
 
@@ -895,14 +895,14 @@ def register(ctx) -> None:
                     from dataclasses import replace as _replace
                     fields["standalone_send"] = _replace(policy, media=True)
                 except Exception:
-                    logger.debug("[EmailCronSubject] standalone media policy not updated", exc_info=True)
+                    logger.debug("[EmailPlus] standalone media policy not updated", exc_info=True)
             return ctx.register_platform(**fields)
 
     try:
         email_base.register(_EmailRegistration())
     except Exception as exc:
         detail = f"register failed: {type(exc).__name__}: {exc}"
-        logger.exception("[EmailCronSubject] overriding the email platform failed; "
+        logger.exception("[EmailPlus] overriding the email platform failed; "
                          "keeping the bundled adapter")
         _alert(detail)
         return
@@ -910,7 +910,7 @@ def register(ctx) -> None:
     register_section = getattr(ctx, "register_system_prompt_section", None)
     if callable(register_section):
         try:
-            register_section("email-cron-subject", _PROMPT_HINT)
+            register_section("email-plus", _PROMPT_HINT)
         except Exception:
-            logger.debug("[EmailCronSubject] prompt section registration skipped", exc_info=True)
-    logger.info("[EmailCronSubject] registered email platform override (template=%r)", template)
+            logger.debug("[EmailPlus] prompt section registration skipped", exc_info=True)
+    logger.info("[EmailPlus] registered email platform override (template=%r)", template)

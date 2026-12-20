@@ -1,8 +1,8 @@
-"""Unit tests for email-cron-subject (stdlib unittest, no pytest needed).
+"""Unit tests for email-plus (stdlib unittest, no pytest needed).
 
 Run from the Hermes source/install root:
   HERMES_SRC=<Hermes install dir> HERMES_HOME=<Hermes data dir> \
-      <python> <plugin dir>/tests/test_email_cron_subject.py
+      <python> <plugin dir>/tests/test_email_plus.py
 """
 
 from __future__ import annotations
@@ -23,11 +23,11 @@ if _HERMES_SRC not in sys.path:
 from gateway.config import PlatformConfig  # noqa: E402
 from plugins.platforms.email import adapter as email_base  # noqa: E402
 
-_spec = importlib.util.spec_from_file_location("email_cron_subject_adapter_under_test", ROOT / "adapter.py")
+_spec = importlib.util.spec_from_file_location("email_plus_adapter_under_test", ROOT / "adapter.py")
 plugin = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(plugin)
 
-_spec_n = importlib.util.spec_from_file_location("email_cron_subject_notify_under_test", ROOT / "notify.py")
+_spec_n = importlib.util.spec_from_file_location("email_plus_notify_under_test", ROOT / "notify.py")
 notify_mod = importlib.util.module_from_spec(_spec_n)
 _spec_n.loader.exec_module(notify_mod)
 
@@ -41,7 +41,7 @@ ENV = {
 
 def _adapter(**kwargs):
     with patch.dict(os.environ, ENV, clear=False):
-        a = plugin.EmailCronSubjectAdapter(PlatformConfig(enabled=True, extra={}), **kwargs)
+        a = plugin.EmailPlusAdapter(PlatformConfig(enabled=True, extra={}), **kwargs)
     a._smtp_send = MagicMock()
     return a
 
@@ -68,7 +68,7 @@ def _plain_body(msg):
     raise AssertionError("message has no text/plain part")
 
 
-class CronSubjectTests(unittest.TestCase):
+class EmailPlusTests(unittest.TestCase):
     def test_job_id_subject_and_fresh_thread(self):
         adapter = _adapter()
         with patch.object(plugin, "_cron_job", return_value={"name": "nightly-report"}):
@@ -487,7 +487,7 @@ class RegistrationTests(unittest.TestCase):
         self.assertIsNotNone(factory)
         with patch.dict(os.environ, ENV, clear=False):
             a = factory(PlatformConfig(enabled=True, extra={}))
-        self.assertIsInstance(a, plugin.EmailCronSubjectAdapter)
+        self.assertIsInstance(a, plugin.EmailPlusAdapter)
         self.assertIn("EMAIL_ADDRESS", captured.get("required_env") or [])
         self.assertEqual(captured.get("allowed_users_env"), "EMAIL_ALLOWED_USERS")
         self.assertTrue(callable(captured.get("standalone_sender_fn")))
@@ -529,8 +529,8 @@ class RegistrationTests(unittest.TestCase):
         with patch.object(plugin, "self_check", return_value=(True, "")), \
                 patch.object(plugin, "_mark_ok"):
             plugin.register(FakeCtx())
-        self.assertIn("email-cron-subject", sections)
-        self.assertIn("[[subject:", sections["email-cron-subject"])
+        self.assertIn("email-plus", sections)
+        self.assertIn("[[subject:", sections["email-plus"])
 
     def test_register_enables_standalone_media_policy(self):
         captured = {}

@@ -1,4 +1,4 @@
-"""Standalone failure alert for email-cron-subject.
+"""Standalone failure alert for email-plus.
 
 Deliberately stdlib-only: it must still be able to send a notification when the
 bundled email adapter internals changed and the plugin's own code cannot load.
@@ -19,8 +19,8 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_ID = "email-cron-subject"
-ALERT_SUBJECT = "[Hermes] email-cron-subject 不兼容，已回退内置邮件适配器"
+PLUGIN_ID = "email-plus"
+ALERT_SUBJECT = "[Hermes] email-plus 不兼容，已回退内置邮件适配器"
 
 
 def _home() -> Path:
@@ -69,7 +69,7 @@ def _save_state(data: dict) -> None:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, path)
     except OSError as exc:
-        logger.warning("[EmailCronSubject] cannot write alert state %s: %s", path, exc)
+        logger.warning("[EmailPlus] cannot write alert state %s: %s", path, exc)
 
 
 def mark_ok() -> None:
@@ -124,14 +124,14 @@ def notify_failure(detail: str) -> bool:
         pass
     recipient = _read_env("EMAIL_HOME_ADDRESS") or _read_env("EMAIL_HOME_CHANNEL") or _read_env("EMAIL_ADDRESS")
     body = (
-        "email-cron-subject 兼容性自检未通过，已自动跳过该插件并回退内置邮件适配器。\n"
+        "email-plus 兼容性自检未通过，已自动跳过该插件并回退内置邮件适配器。\n"
         "定时任务邮件和 Agent 发信仍可正常发送，但标题恢复为默认值。\n\n"
         f"原因：\n{detail[:1500]}\n"
     )
     try:
         _send_smtp(recipient, ALERT_SUBJECT, body)
     except Exception as exc:
-        logger.warning("[EmailCronSubject] compatibility alert email failed: %s", exc)
+        logger.warning("[EmailPlus] compatibility alert email failed: %s", exc)
         return False
     _save_state({"last_key": key, "notified_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                  "detail": detail[:500]})
