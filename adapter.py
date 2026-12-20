@@ -18,9 +18,12 @@ Subject resolution order (per cron delivery):
 from __future__ import annotations
 
 import asyncio
+from email import encoders as _email_encoders
+from email.mime.base import MIMEBase as _MIMEBase
 import html as _html
 import inspect
 import logging
+import mimetypes
 import re
 import smtplib
 import threading
@@ -103,6 +106,29 @@ def render_html_body(text: str) -> str:
         '<div style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Arial,sans-serif;'
         f'font-size:14px;line-height:1.6;color:#222">{body}</div>'
     )
+
+
+def build_alternative_body(body: str):
+    """multipart/alternative with both the plain-text original and its HTML rendering."""
+    alt = email_base.MIMEMultipart("alternative")
+    alt.attach(email_base.MIMEText(str(body or ""), "plain", "utf-8"))
+    alt.attach(email_base.MIMEText(render_html_body(body), "html", "utf-8"))
+    return alt
+
+
+def _attach_path(msg, path: Path, filename: Optional[str] = None) -> None:
+    """Attach a file with a guessed MIME type and UTF-8-safe filename parameter."""
+    name = filename or path.name
+    ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    maintype, _, subtype = ctype.partition("/")
+    if not maintype or not subtype:
+        maintype, subtype = "application", "octet-stream"
+    part = _MIMEBase(maintype, subtype)
+    with open(path, "rb") as handle:
+        part.set_payload(handle.read())
+    _email_encoders.encode_base64(part)
+    part.add_header("Content-Disposition", "attachment", filename=name)
+    msg.attach(part)
 
 
 def _clean_subject(text: Any) -> str:
@@ -235,6 +261,11 @@ class EmailCronSubjectAdapter(email_base.EmailAdapter):
             return None, None
         return subject, message_id
 
+    @staticmethod
+    def _cache_allowed(metadata: Optional[dict]) -> bool:
+        """Recent-subject cache is only for cron delivery media (it carries `notify`)."""
+        return isinstance(metadata, dict) and ("notify" in metadata or "job_id" in metadata)
+
     def _media_subject(self, chat_id: str, content: str,
                        metadata: Optional[dict]) -> tuple[Optional[str], str, Optional[str]]:
         """Resolve subject for an attachment-bearing send (no cron body to inspect)."""
@@ -244,9 +275,10 @@ class EmailCronSubjectAdapter(email_base.EmailAdapter):
         subject = self._subject_for(body, metadata)
         if subject:
             return subject, body, None
-        cached_subject, cached_message_id = self._cached_subject(chat_id)
-        if cached_subject:
-            return cached_subject, body, cached_message_id
+        if self._cache_allowed(metadata):
+            cached_subject, cached_message_id = self._cached_subject(chat_id)
+            if cached_subject:
+                return cached_subject, body, cached_message_id
         return None, body, None
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
@@ -276,7 +308,7 @@ class EmailCronSubjectAdapter(email_base.EmailAdapter):
                 if isinstance(parts, list):
                     for index, part in enumerate(parts):
                         if getattr(part, "get_content_type", lambda: "")() == "text/plain":
-                            parts[index] = email_base.MIMEText(render_html_body(body), "html", "utf-8")
+                            parts[index] = build_alternative_body(body)
                             break
             return msg, msg_id, resolved_subject
         # Cron mail is a fresh message: no Re: prefix.  Attachment mails carry the same
@@ -291,8 +323,22 @@ class EmailCronSubjectAdapter(email_base.EmailAdapter):
         for key, value in headers:
             msg[key] = value
         if body or attach_empty_body:
-            msg.attach(email_base.MIMEText(render_html_body(body), "html", "utf-8"))
+            msg.attach(build_alternative_body(body))
         return msg, msg_id, subject
+
+    def _send_with_files(self, to_addr: str, body: str, files: list[tuple[Path, str]], *,
+                         lenient: bool, reply_to_msg_id: Optional[str] = None) -> str:
+        """Reply skeleton plus attachments with MIME type and RFC 2231 filename encoding."""
+        msg, msg_id, _ = self._new_reply(to_addr, body, reply_to_msg_id, attach_empty_body=not files)
+        for path, name in files:
+            try:
+                _attach_path(msg, Path(path), name)
+            except Exception as exc:
+                if not lenient:
+                    raise
+                logger.warning("[Email] Failed to attach %s: %s", path, exc)
+        self._smtp_send(msg)
+        return msg_id
 
     async def send_image(self, chat_id: str, image_url: str, caption: Optional[str] = None,
                          reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None):
@@ -394,12 +440,12 @@ def _make_standalone_send(template: str):
                 or email_base.t("platform.email.standalone_subject")
             attachments = _attachable_paths(media_files)
             if attachments:
-                msg = email_base.MIMEMultipart()
-                msg.attach(email_base.MIMEText(render_html_body(body), "html", "utf-8"))
+                msg = email_base.MIMEMultipart("mixed")
+                msg.attach(build_alternative_body(body))
                 for path in attachments:
-                    email_base._attach_file(msg, path, path.name)
+                    _attach_path(msg, path, path.name)
             else:
-                msg = email_base.MIMEText(render_html_body(body), "html", "utf-8")
+                msg = build_alternative_body(body)
             for key, value in (("From", address), ("To", chat_id), ("Subject", subject),
                                ("Date", email_base.formatdate(localtime=True))):
                 msg[key] = value
@@ -431,7 +477,7 @@ def _make_standalone_send(template: str):
 _REQUIRED_BASE_SYMBOLS = (
     "EmailAdapter", "register", "MIMEMultipart", "MIMEText", "formatdate", "t",
     "send_error", "_get_secret", "_esecret_int", "_normalize_security", "_esecret_bool",
-    "is_truthy_value", "_open_smtp", "_tls_context", "_attach_file",
+    "is_truthy_value", "_open_smtp", "_tls_context",
 )
 _REQUIRED_ADAPTER_METHODS = ("send", "_send_email", "_new_reply", "_message_id_domain", "_smtp_send")
 
@@ -508,6 +554,9 @@ async def _probe_async(template: str) -> bool:
         raise RuntimeError(f"cron subject mismatch: got {got!r}, want {want!r}")
     if captured[-1]["In-Reply-To"] is not None or captured[-1]["References"] is not None:
         raise RuntimeError("cron mail unexpectedly carries threading headers")
+    types = [part.get_content_type() for part in captured[-1].walk()]
+    if not {"multipart/alternative", "text/plain", "text/html"} <= set(types):
+        raise RuntimeError(f"cron body must ship plain+html alternatives, got {types}")
     cron_message_id = getattr(result, "message_id", None)
 
     # Attachment follow-up: must reuse the cron subject and thread under the text mail.
@@ -518,7 +567,8 @@ async def _probe_async(template: str) -> bool:
     try:
         Path(tmp_path).write_text("probe attachment", encoding="utf-8")
         before = len(captured)
-        result = await adapter.send_document("compat-probe@example.invalid", tmp_path, caption="")
+        result = await adapter.send_document("compat-probe@example.invalid", tmp_path, caption="",
+                                             metadata={"notify": True})
         if not getattr(result, "success", False) or len(captured) == before:
             raise RuntimeError("attachment send returned failure")
         attachment_msg = captured[-1]
@@ -526,8 +576,11 @@ async def _probe_async(template: str) -> bool:
             raise RuntimeError(f"attachment subject mismatch: got {attachment_msg['Subject']!r}, want {want!r}")
         if cron_message_id and attachment_msg["In-Reply-To"] != cron_message_id:
             raise RuntimeError("attachment mail is not threaded under the cron text mail")
-        if not (attachment_msg.is_multipart() and any(p.get_filename() for p in attachment_msg.walk())):
+        attached_part = next((p for p in attachment_msg.walk() if p.get_filename()), None)
+        if attached_part is None:
             raise RuntimeError("attachment missing from the MIME message")
+        if attached_part.get_content_type() != "text/plain":
+            raise RuntimeError(f"attachment MIME type not guessed from extension: {attached_part.get_content_type()}")
     finally:
         try:
             _os.unlink(tmp_path)

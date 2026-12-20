@@ -1,7 +1,7 @@
 name: email-cron-subject
 label: Email Cron Subject
 kind: platform
-version: 0.2.0
+version: 0.2.1
 description: >
   Override the bundled Email gateway adapter so outbound mail gets real
   Subject headers: per-job subjects for cron deliveries, explicit
