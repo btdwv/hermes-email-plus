@@ -1,6 +1,6 @@
-"""Cron-aware Subject header for the bundled Hermes Email platform adapter.
+"""Cron-aware Subject header + templated HTML bodies for the bundled email platform.
 
-Only the outbound subject seams are specialized:
+Subject seams:
 
 * ``EmailCronSubjectAdapter.send()`` resolves a cron delivery (metadata job_id,
   or a ``Cronjob Response: <name>`` body header) to a real subject and sends a
@@ -12,7 +12,17 @@ Only the outbound subject seams are specialized:
 Subject resolution order (per cron delivery):
   1. the job's own ``email_subject`` field in the cron job store, if set;
   2. the configured template (``plugins.entries.email-cron-subject.settings.subject_template``,
-     default ``[Hermes] {name}``). Placeholders: ``{name}``, ``{id}``, ``{date}``.
+     default ``[Hermes] {icon} {name}``). Placeholders: ``{name}``, ``{id}``,
+     ``{date}``, ``{icon}``.
+
+Status icons: cron deliveries detected as success get a green check (✅) and
+failed ones a red cross (❌), both in the subject and via the status template.
+
+Bodies: Markdown is rendered to sanitized inline-styled HTML and wrapped in a
+Jinja2 template from ``<HERMES_HOME>/email-templates/`` (fallback: bundled
+``templates/``). Selection: ``[[template: name]]`` marker in the body, then the
+job's ``email_template`` field, then the plugin setting ``template``; without an
+explicit name the status picks ``job-success`` / ``job-failed``, else ``default``.
 """
 
 from __future__ import annotations
@@ -21,6 +31,7 @@ import asyncio
 from email import encoders as _email_encoders
 from email.mime.base import MIMEBase as _MIMEBase
 import html as _html
+import importlib.util as _importlib_util
 import inspect
 import logging
 import mimetypes
@@ -36,11 +47,62 @@ from plugins.platforms.email import adapter as email_base
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_SUBJECT_TEMPLATE = "[Hermes] {name}"
+DEFAULT_SUBJECT_TEMPLATE = "[Hermes] {icon} {name}"
+
+SUBJECT_STATUS_ICONS = {"success": "\u2705", "failed": "\u274c"}
 
 # Set by send()/standalone wrappers for the duration of one synchronous SMTP build.
 # Thread-local: the blocking MIME build runs in an executor worker thread per send.
 _SUBJECT_TLS = threading.local()
+# Per-send rendering context (template name, status, job info) read by build_alternative_body().
+_RENDER_TLS = threading.local()
+
+
+def _load_template_module():
+    """Load the sibling template module (package import first, file path fallback)."""
+    try:
+        from . import template as module  # type: ignore
+        return module
+    except Exception:
+        pass
+    try:
+        path = Path(__file__).with_name("template.py")
+        spec = _importlib_util.spec_from_file_location("email_cron_subject_template", path)
+        if spec is None or spec.loader is None:
+            return None
+        module = _importlib_util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception:
+        logger.warning("[EmailCronSubject] template module unavailable; using inline renderer",
+                       exc_info=True)
+        return None
+
+
+_template = _load_template_module()
+
+
+def clean_template_name(value: Any) -> str:
+    if _template is not None:
+        try:
+            return _template.clean_template_name(value)
+        except Exception:
+            pass
+    return " ".join(str(value or "").split()).strip()
+
+
+def _push_render_ctx(ctx: Optional[dict]) -> Optional[dict]:
+    previous = getattr(_RENDER_TLS, "ctx", None)
+    _RENDER_TLS.ctx = ctx
+    return previous
+
+
+def _pop_render_ctx(previous: Optional[dict]) -> None:
+    _RENDER_TLS.ctx = previous
+
+
+def _current_render_ctx() -> dict:
+    return getattr(_RENDER_TLS, "ctx", None) or {}
 
 _CRON_HEADER_RE = re.compile(r"^Cronjob Response:[ \t]*(.+?)[ \t]*$", re.MULTILINE)
 # Explicit subject marker on the first line of an outgoing message:
@@ -51,8 +113,10 @@ _SUBJECT_MARKER_RE = re.compile(
     re.IGNORECASE)
 
 _PROMPT_HINT = (
-    "邮件自定义标题：发邮件或回复邮件时，可在正文第一行写 `[[subject: 标题]]`，"
-    "该行会成为真正的邮件主题并从正文移除；不写则沿用默认标题。"
+    "邮件自定义标题与版式：发邮件或回复邮件时，可在正文开头写 `[[subject: 标题]]` 和/或 "
+    "`[[template: 模板名]]`，各占一行；标记行会从正文移除。不写标题则沿用默认标题，"
+    "不写模板则按任务状态自动选（成功 job-success、失败 job-failed，其余 default）。"
+    "模板文件在 `$HERMES_HOME/email-templates/<名字>.html`，可用模板变量见技能 email-templates。"
     "适用于 `hermes send --to email:...` 和邮件回复。"
 )
 
@@ -108,11 +172,32 @@ def render_html_body(text: str) -> str:
     )
 
 
+def render_body_html(body: str, ctx: Optional[dict] = None) -> str:
+    """Render the HTML alternative: template-driven, falling back to the inline style."""
+    context = ctx if ctx is not None else _current_render_ctx()
+    if _template is not None:
+        try:
+            return _template.render_email_html(
+                str(body or ""),
+                template_name=str(context.get("template") or ""),
+                status=str(context.get("status") or "unknown"),
+                subject=str(context.get("subject") or ""),
+                job_name=str(context.get("job_name") or ""),
+                job_id=str(context.get("job_id") or ""),
+                template_dir=str(context.get("template_dir") or "") or None,
+                fallback=render_html_body,
+            )
+        except Exception:
+            logger.warning("[EmailCronSubject] template render failed; using inline renderer",
+                           exc_info=True)
+    return render_html_body(body)
+
+
 def build_alternative_body(body: str):
-    """multipart/alternative with both the plain-text original and its HTML rendering."""
+    """multipart/alternative with both the plain-text original and its templated HTML."""
     alt = email_base.MIMEMultipart("alternative")
     alt.attach(email_base.MIMEText(str(body or ""), "plain", "utf-8"))
-    alt.attach(email_base.MIMEText(render_html_body(body), "html", "utf-8"))
+    alt.attach(email_base.MIMEText(render_body_html(body), "html", "utf-8"))
     return alt
 
 
@@ -136,16 +221,29 @@ def _clean_subject(text: Any) -> str:
     return " ".join(str(text or "").split())[:300]
 
 
-def extract_subject_marker(content: str) -> tuple[Optional[str], str]:
-    """Split a leading ``[[subject: ...]]`` line into (subject, remaining body)."""
+def extract_markers(content: str) -> tuple[Optional[str], Optional[str], str]:
+    """Split leading ``[[subject: ...]]`` / ``[[template: ...]]`` lines.
+
+    Returns ``(subject, template_name, remaining_body)``.
+    """
+    if _template is not None:
+        subject, template, body = _template.extract_markers(content or "")
+        return (_clean_subject(subject) if subject else None,
+                clean_template_name(template) if template else None, body)
     text = content or ""
     match = _SUBJECT_MARKER_RE.match(text)
     if not match:
-        return None, content
+        return None, None, text
     subject = _clean_subject(match.group("subject"))
     if not subject:
-        return None, content
-    return subject, text[match.end():].lstrip("\r\n")
+        return None, None, text
+    return subject, None, text[match.end():].lstrip("\r\n")
+
+
+def extract_subject_marker(content: str) -> tuple[Optional[str], str]:
+    """Split a leading ``[[subject: ...]]`` line into (subject, remaining body)."""
+    subject, _template_name, body = extract_markers(content)
+    return subject, body
 
 
 def _hermes_date() -> str:
@@ -157,9 +255,10 @@ def _hermes_date() -> str:
         return datetime.now().strftime("%Y-%m-%d")
 
 
-def format_subject(template: str, *, name: str, job_id: str = "", date: str = "") -> str:
+def format_subject(template: str, *, name: str, job_id: str = "", date: str = "",
+                   icon: str = "") -> str:
     try:
-        return template.format(name=name, id=job_id, date=date)
+        return template.format(name=name, id=job_id, date=date, icon=icon or "")
     except (KeyError, IndexError, ValueError):
         return template
 
@@ -190,8 +289,19 @@ def _context_cron_job() -> Optional[dict]:
     return None
 
 
-def resolve_subject(template: str, *, content: str, metadata: Optional[dict]) -> Optional[str]:
-    """Return a subject for cron-shaped sends, or None to keep bundled behaviour."""
+def _cron_status(content: str) -> str:
+    """Status for a resolved cron delivery payload: success or failed."""
+    if _template is not None:
+        try:
+            return _template.detect_status(content or "", is_cron=True)
+        except Exception:
+            pass
+    return "success"
+
+
+def resolve_cron_info(template: str, *, content: str,
+                      metadata: Optional[dict]) -> Optional[dict]:
+    """Resolve cron delivery facts: name, job, status, icon, subject."""
     job_id = str((metadata or {}).get("job_id") or "").strip()
     job = _cron_job(job_id)
     if job is None:
@@ -211,90 +321,165 @@ def resolve_subject(template: str, *, content: str, metadata: Optional[dict]) ->
             name = match.group(1).strip()
     if not name:
         return None
+    status = _cron_status(content)
+    icon = SUBJECT_STATUS_ICONS.get(status, "")
     custom = str((job or {}).get("email_subject") or "").strip()
-    subject = format_subject(custom or template, name=name, job_id=job_id, date=_hermes_date())
-    subject = _clean_subject(subject)
-    return subject or None
+    chosen = custom or template
+    subject = format_subject(chosen, name=name, job_id=job_id, date=_hermes_date(), icon=icon)
+    if icon and "{icon}" not in chosen:
+        subject = f"{icon} {subject}"
+    subject = _clean_subject(subject) or _clean_subject(f"{icon} {name}")
+    return {"subject": subject or None, "name": name, "job_id": job_id, "job": job or {},
+            "status": status, "icon": icon}
 
 
-def _run_with_subject(subject: str, fn, *args, parent_msg_id: Optional[str] = None, **kwargs):
+def resolve_subject(template: str, *, content: str, metadata: Optional[dict]) -> Optional[str]:
+    """Return a subject for cron-shaped sends, or None to keep bundled behaviour."""
+    info = resolve_cron_info(template, content=content, metadata=metadata)
+    return info["subject"] if info else None
+
+
+def _run_with_subject(subject: Optional[str], fn, *args, parent_msg_id: Optional[str] = None,
+                      render_ctx: Optional[dict] = None, **kwargs):
     previous = getattr(_SUBJECT_TLS, "subject", None)
     previous_parent = getattr(_SUBJECT_TLS, "parent_msg_id", None)
+    previous_ctx = getattr(_RENDER_TLS, "ctx", None)
     _SUBJECT_TLS.subject = subject
     _SUBJECT_TLS.parent_msg_id = parent_msg_id
+    if render_ctx is not None:
+        _RENDER_TLS.ctx = render_ctx
     try:
         return fn(*args, **kwargs)
     finally:
         _SUBJECT_TLS.subject = previous
         _SUBJECT_TLS.parent_msg_id = previous_parent
+        if render_ctx is not None:
+            _RENDER_TLS.ctx = previous_ctx
 
 
 class EmailCronSubjectAdapter(email_base.EmailAdapter):
     """Bundled Email adapter; cron deliveries get their job-derived Subject."""
 
-    def __init__(self, config, subject_template: str = DEFAULT_SUBJECT_TEMPLATE):
+    def __init__(self, config, subject_template: str = DEFAULT_SUBJECT_TEMPLATE,
+                 default_template: str = "", template_dir: str = ""):
         super().__init__(config)
         self._subject_template = str(subject_template or DEFAULT_SUBJECT_TEMPLATE)
-        # chat_id -> (subject, message_id, timestamp) of the last custom-subject mail.
+        self._default_template = clean_template_name(default_template)
+        self._template_dir = str(template_dir or "")
+        # chat_id -> last custom-subject mail (subject, message_id, status, template).
         # Cron delivers attachments as separate adapter calls without job metadata;
         # the follow-up attachment mail reuses this subject and threads under it.
-        self._recent_subjects: dict[str, tuple[str, Optional[str], float]] = {}
+        self._recent_subjects: dict[str, dict[str, Any]] = {}
         self._recent_subject_ttl = 180.0
 
     def _subject_for(self, content: str, metadata: Optional[dict]) -> Optional[str]:
         return resolve_subject(self._subject_template, content=content or "", metadata=metadata)
 
-    def _remember_subject(self, chat_id: str, subject: str, message_id: Optional[str]) -> None:
+    def _remember_subject(self, chat_id: str, subject: str, message_id: Optional[str],
+                          ctx: Optional[dict] = None) -> None:
         now = time.time()
-        self._recent_subjects[chat_id] = (subject, message_id, now)
+        context = ctx or {}
+        self._recent_subjects[chat_id] = {
+            "subject": subject, "message_id": message_id, "ts": now,
+            "status": context.get("status", "unknown"),
+            "template": context.get("template", ""),
+        }
         if len(self._recent_subjects) > 50:
             self._recent_subjects = {k: v for k, v in self._recent_subjects.items()
-                                     if now - v[2] <= self._recent_subject_ttl}
+                                     if now - v["ts"] <= self._recent_subject_ttl}
 
-    def _cached_subject(self, chat_id: str) -> tuple[Optional[str], Optional[str]]:
+    def _cached_subject(self, chat_id: str) -> Optional[dict]:
         entry = self._recent_subjects.get(chat_id)
         if not entry:
-            return None, None
-        subject, message_id, ts = entry
-        if time.time() - ts > self._recent_subject_ttl:
+            return None
+        if time.time() - entry["ts"] > self._recent_subject_ttl:
             self._recent_subjects.pop(chat_id, None)
-            return None, None
-        return subject, message_id
+            return None
+        return entry
 
     @staticmethod
     def _cache_allowed(metadata: Optional[dict]) -> bool:
         """Recent-subject cache is only for cron delivery media (it carries `notify`)."""
         return isinstance(metadata, dict) and ("notify" in metadata or "job_id" in metadata)
 
-    def _media_subject(self, chat_id: str, content: str,
-                       metadata: Optional[dict]) -> tuple[Optional[str], str, Optional[str]]:
-        """Resolve subject for an attachment-bearing send (no cron body to inspect)."""
-        marker_subject, body = extract_subject_marker(content or "")
-        if marker_subject:
-            return marker_subject, body, None
-        subject = self._subject_for(body, metadata)
-        if subject:
-            return subject, body, None
+    def _render_context(self, *, subject: Optional[str], template: str, status: str,
+                        job_name: str = "", job_id: str = "") -> dict:
+        return {"subject": subject or "", "template": template or self._default_template,
+                "status": status, "job_name": job_name, "job_id": job_id,
+                "template_dir": self._template_dir}
+
+    def _delivery_context(self, content: str, metadata: Optional[dict]) -> tuple[dict, str]:
+        """Strip markers and resolve (render context, body) for a text send."""
+        marker_subject, marker_template, body = extract_markers(content or "")
+        info = resolve_cron_info(self._subject_template, content=body, metadata=metadata)
+        if info:
+            subject = marker_subject or info["subject"]
+            job = info.get("job") or {}
+            template = (marker_template or clean_template_name(job.get("email_template"))
+                        or self._default_template)
+            ctx = self._render_context(subject=subject, template=template,
+                                       status=info["status"], job_name=info.get("name") or "",
+                                       job_id=info.get("job_id") or "")
+            return ctx, body
+        ctx = self._render_context(subject=marker_subject, template=marker_template or "",
+                                   status="unknown")
+        return ctx, body
+
+    def _media_context(self, chat_id: str, content: str,
+                       metadata: Optional[dict]) -> tuple[Optional[dict], str, Optional[str]]:
+        """Resolve render context for an attachment-bearing send (no cron body to inspect)."""
+        marker_subject, marker_template, body = extract_markers(content or "")
+        info = resolve_cron_info(self._subject_template, content=body, metadata=metadata)
+        if info:
+            job = info.get("job") or {}
+            template = (marker_template or clean_template_name(job.get("email_template"))
+                        or self._default_template)
+            ctx = self._render_context(subject=marker_subject or info["subject"], template=template,
+                                       status=info["status"], job_name=info.get("name") or "",
+                                       job_id=info.get("job_id") or "")
+            return ctx, body, None
+        if marker_subject or marker_template:
+            ctx = self._render_context(subject=marker_subject, template=marker_template or "",
+                                       status="unknown")
+            return ctx, body, None
         if self._cache_allowed(metadata):
-            cached_subject, cached_message_id = self._cached_subject(chat_id)
-            if cached_subject:
-                return cached_subject, body, cached_message_id
+            cached = self._cached_subject(chat_id)
+            if cached:
+                ctx = self._render_context(subject=cached["subject"],
+                                           template=cached.get("template") or "",
+                                           status=cached.get("status", "unknown"))
+                return ctx, body, cached.get("message_id")
         return None, body, None
+
+    async def _run_plain_send(self, chat_id: str, body: str, reply_to: Optional[str],
+                              ctx: dict) -> "email_base.SendResult":
+        """Non-cron send: bundled reply path with the template context applied."""
+        def _send():
+            previous = _push_render_ctx(ctx)
+            try:
+                return self._send_email(chat_id, body, reply_to)
+            finally:
+                _pop_render_ctx(previous)
+
+        return await self._run_send(_send, (), "[Email] Send failed to %s: %s", chat_id)
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[dict[str, Any]] = None) -> "email_base.SendResult":
-        marker_subject, body = extract_subject_marker(content)
-        subject = marker_subject or self._subject_for(body, metadata)
+        ctx, body = self._delivery_context(content, metadata)
+        subject = ctx.get("subject")
         if not subject:
-            return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
-        job_id = str((metadata or {}).get("job_id") or "")
-        logger.info("[EmailCronSubject] outbound subject=%r job_id=%s", subject, job_id or "-")
-        result = await self._run_send(
-            _run_with_subject, (subject, self._send_email, chat_id, body, reply_to),
-            "[Email] Send failed to %s: %s", chat_id,
-        )
+            return await self._run_plain_send(chat_id, body, reply_to, ctx)
+        job_id = ctx.get("job_id") or str((metadata or {}).get("job_id") or "")
+        logger.info("[EmailCronSubject] outbound subject=%r status=%s job_id=%s",
+                    subject, ctx.get("status"), job_id or "-")
+
+        def _send():
+            return _run_with_subject(subject, self._send_email, chat_id, body, reply_to,
+                                     render_ctx=ctx)
+
+        result = await self._run_send(_send, (), "[Email] Send failed to %s: %s", chat_id)
         if getattr(result, "success", False):
-            self._remember_subject(chat_id, subject, getattr(result, "message_id", None))
+            self._remember_subject(chat_id, subject, getattr(result, "message_id", None), ctx)
         return result
 
     def _new_reply(self, to_addr: str, body: str, reply_to_msg_id: Optional[str] = None, *,
@@ -350,16 +535,18 @@ class EmailCronSubjectAdapter(email_base.EmailAdapter):
                             file_name: Optional[str] = None, reply_to: Optional[str] = None,
                             metadata: Optional[dict[str, Any]] = None, **kwargs):
         """Attachment mail: reuse the cron/custom subject and thread under the text mail."""
-        subject, body, parent_id = self._media_subject(chat_id, caption or "", metadata)
-        if not subject:
+        ctx, body, parent_id = self._media_context(chat_id, caption or "", metadata)
+        if ctx is None:
             return await super().send_document(chat_id, file_path, caption=caption, file_name=file_name,
                                                reply_to=reply_to, metadata=metadata, **kwargs)
-        logger.info("[EmailCronSubject] attachment subject=%r file=%s", subject, Path(file_path).name)
+        subject = ctx.get("subject") or None
+        logger.info("[EmailCronSubject] attachment subject=%r file=%s",
+                    subject or "-", Path(file_path).name)
 
         def _send():
             return _run_with_subject(subject, self._send_email_with_attachment,
                                      chat_id, body, file_path, file_name, reply_to,
-                                     parent_msg_id=parent_id)
+                                     parent_msg_id=parent_id, render_ctx=ctx)
 
         return await self._run_send(_send, (), "[Email] Send document failed: %s")
 
@@ -375,9 +562,10 @@ class EmailCronSubjectAdapter(email_base.EmailAdapter):
         """Bundled batching plus the same custom subject for image batches."""
         if not images:
             return email_base.SendResult(success=False, error="no images to send")
-        subject, _, parent_id = self._media_subject(chat_id, "", metadata)
-        if not subject:
+        ctx, _, parent_id = self._media_context(chat_id, "", metadata)
+        if ctx is None:
             return await super().send_multiple_images(chat_id, images, metadata=metadata, human_delay=human_delay)
+        subject = ctx.get("subject") or None
         from urllib.parse import unquote as _unquote
         body_parts, local_paths = [], []
         for image_url, alt_text in images:
@@ -395,9 +583,11 @@ class EmailCronSubjectAdapter(email_base.EmailAdapter):
 
         def _send():
             return _run_with_subject(subject, self._send_email_with_attachments,
-                                     chat_id, body, local_paths, parent_msg_id=parent_id)
+                                     chat_id, body, local_paths, parent_msg_id=parent_id,
+                                     render_ctx=ctx)
 
-        logger.info("[EmailCronSubject] images subject=%r count=%d", subject, len(local_paths))
+        logger.info("[EmailCronSubject] images subject=%r count=%d",
+                    subject or "-", len(local_paths))
         return await self._run_send(_send, (), "[Email] Multi-image send failed: %s")
 
 
@@ -416,7 +606,7 @@ def _attachable_paths(media_files) -> list[Path]:
     return paths
 
 
-def _make_standalone_send(template: str):
+def _make_standalone_send(template: str, default_template: str = "", template_dir: str = ""):
     async def standalone_send(pconfig, chat_id, message, *, thread_id=None,
                               media_files=None, force_document=False):
         """Out-of-process cron delivery via SMTP, with the same subject resolution."""
@@ -435,17 +625,33 @@ def _make_standalone_send(template: str):
             return email_base.send_error(
                 "Email not configured (EMAIL_ADDRESS, EMAIL_PASSWORD, EMAIL_SMTP_HOST required)")
         try:
-            marker_subject, body = extract_subject_marker(message or "")
-            subject = marker_subject or resolve_subject(template, content=body, metadata=None) \
-                or email_base.t("platform.email.standalone_subject")
-            attachments = _attachable_paths(media_files)
-            if attachments:
-                msg = email_base.MIMEMultipart("mixed")
-                msg.attach(build_alternative_body(body))
-                for path in attachments:
-                    _attach_path(msg, path, path.name)
+            marker_subject, marker_template, body = extract_markers(message or "")
+            info = resolve_cron_info(template, content=body, metadata=None)
+            if info:
+                subject = marker_subject or info["subject"]
+                job = info.get("job") or {}
+                ctx = {"subject": subject or "", "status": info["status"],
+                       "job_name": info.get("name") or "", "job_id": info.get("job_id") or "",
+                       "template": (marker_template or clean_template_name(job.get("email_template"))
+                                    or clean_template_name(default_template)),
+                       "template_dir": str(template_dir or "")}
             else:
-                msg = build_alternative_body(body)
+                subject = marker_subject or email_base.t("platform.email.standalone_subject")
+                ctx = {"subject": subject or "", "status": "unknown", "job_name": "", "job_id": "",
+                       "template": marker_template or clean_template_name(default_template),
+                       "template_dir": str(template_dir or "")}
+            attachments = _attachable_paths(media_files)
+            previous_ctx = _push_render_ctx(ctx)
+            try:
+                if attachments:
+                    msg = email_base.MIMEMultipart("mixed")
+                    msg.attach(build_alternative_body(body))
+                    for path in attachments:
+                        _attach_path(msg, path, path.name)
+                else:
+                    msg = build_alternative_body(body)
+            finally:
+                _pop_render_ctx(previous_ctx)
             for key, value in (("From", address), ("To", chat_id), ("Subject", subject),
                                ("Date", email_base.formatdate(localtime=True))):
                 msg[key] = value
@@ -461,8 +667,8 @@ def _make_standalone_send(template: str):
                     server.quit()
                 except Exception:
                     server.close()
-            logger.info("[EmailCronSubject] standalone mail subject=%r attachments=%d",
-                        subject, len(attachments))
+            logger.info("[EmailCronSubject] standalone mail subject=%r status=%s attachments=%d",
+                        subject, ctx.get("status"), len(attachments))
             return {"success": True, "platform": "email", "chat_id": chat_id}
         except Exception as exc:
             try:
@@ -602,6 +808,16 @@ async def _probe_async(template: str) -> bool:
         raise RuntimeError("plain send fell through to the bundled adapter and failed")
     if not str(captured[-1]["Subject"] or "").strip():
         raise RuntimeError("plain send produced no subject")
+
+    # Rendered body must keep text and never leak raw HTML (templates or legacy fallback).
+    html_probe = render_body_html(
+        "probe **bold**\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n<script>alert(1)</script>",
+        {"status": "success", "job_name": "compat-probe", "job_id": "p1", "subject": "probe"},
+    )
+    if "probe" not in html_probe:
+        raise RuntimeError("rendered HTML body lost its content")
+    if "<script" in html_probe.lower():
+        raise RuntimeError("raw HTML leaked into the outbound email body")
     return True
 
 
@@ -644,19 +860,31 @@ def _read_template(ctx) -> str:
     return template
 
 
+def _read_setting(ctx, key: str, default: str = "") -> str:
+    try:
+        value = ctx.get_config(key, default)
+        return value.strip() if isinstance(value, str) else default
+    except Exception:
+        return default
+
+
 def register(ctx) -> None:
     """Re-register the ``email`` platform after a startup compatibility self-check."""
     template = _read_template(ctx)
+    default_template = clean_template_name(_read_setting(ctx, "template", ""))
+    template_dir = _read_setting(ctx, "template_dir", "")
     ok, detail = self_check(template)
     if not ok:
         logger.error("[EmailCronSubject] compatibility self-check failed (%s); "
                      "keeping the bundled email adapter", detail)
         _alert(detail)
         return
-    standalone_send = _make_standalone_send(template)
+    standalone_send = _make_standalone_send(template, default_template, template_dir)
 
     def adapter_factory(config):
-        return EmailCronSubjectAdapter(config, subject_template=template)
+        return EmailCronSubjectAdapter(config, subject_template=template,
+                                       default_template=default_template,
+                                       template_dir=template_dir)
 
     class _EmailRegistration:
         def register_platform(self, **fields):

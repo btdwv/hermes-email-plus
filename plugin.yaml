@@ -1,12 +1,15 @@
 name: email-cron-subject
 label: Email Cron Subject
 kind: platform
-version: 0.2.1
+version: 0.3.0
 description: >
   Override the bundled Email gateway adapter so outbound mail gets real
-  Subject headers: per-job subjects for cron deliveries, explicit
-  [[subject: ...]] markers for agent-sent mail, attachment mails that keep the
-  same subject and thread, HTML bodies with clickable links, and a startup
+  Subject headers (per-job subjects, [[subject: ...]] markers, status icons
+  for cron success/failure), attachment mails that keep the same subject and
+  thread, and templated HTML bodies: Markdown rendered to sanitized
+  inline-styled HTML and wrapped in a Jinja2 template from
+  <HERMES_HOME>/email-templates (status-aware default templates, explicit
+  [[template: ...]] or per-job email_template selection). Includes a startup
   compatibility self-check that falls back to the bundled adapter on mismatch.
   Keeps inbound parsing, replies, authorization, threading and TLS on the
   bundled adapter.

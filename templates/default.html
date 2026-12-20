@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title }}</title>
+</head>
+<body style="margin:0;padding:0;background:#f8fafc;">
+<div style="background:#f8fafc;padding:24px 16px;font-family:'Helvetica Neue',Helvetica,-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;font-size:15px;color:#2d3748;line-height:1.6;">
+  <div style="max-width:760px;margin:0 auto;">
+    {% if icon or title %}
+    <div style="padding:4px 4px 18px 4px;overflow:hidden;">
+      {% if icon %}<div style="float:left;font-size:28px;line-height:40px;height:40px;">{{ icon }}</div>{% endif %}
+      <div style="float:left;{% if icon %}margin-left:12px;{% endif %}height:40px;line-height:40px;font-size:22px;font-weight:700;color:#4a5568;">{{ title }}</div>
+      {% if job_name %}<div style="float:right;height:40px;line-height:40px;font-size:13px;color:#8a94a6;">{{ job_name }}</div>{% endif %}
+      <div style="clear:both;"></div>
+    </div>
+    {% endif %}
+    <div style="background:#ffffff;border:1px solid #e9ecf0;border-top:4px solid #a0aec0;border-radius:6px;padding:24px;">
+      {{ content }}
+    </div>
+    <div style="margin-top:16px;padding:0 4px;font-size:12px;color:#a0aec0;line-height:1.7;">
+      由 Hermes Agent 发送{% if job_name %} · 任务：{{ job_name }}{% endif %}{% if job_id %} · 编号：{{ job_id }}{% endif %} · {{ datetime }}
+    </div>
+  </div>
+</div>
+</body>
+</html>

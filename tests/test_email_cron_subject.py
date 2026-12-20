@@ -78,7 +78,7 @@ class CronSubjectTests(unittest.TestCase):
                 metadata={"job_id": "abc123"}))
         self.assertTrue(res.success)
         msg = _last_msg(adapter)
-        self.assertEqual(msg["Subject"], "[Hermes] nightly-report")
+        self.assertEqual(msg["Subject"], "[Hermes] ✅ nightly-report")
         self.assertIsNone(msg["In-Reply-To"])
         self.assertIsNone(msg["References"])
 
@@ -87,7 +87,7 @@ class CronSubjectTests(unittest.TestCase):
         asyncio.run(adapter.send(
             "me@example.com",
             "Cronjob Response: legacy-job\n(job_id: x)\n-------------\n\nhello"))
-        self.assertEqual(_last_msg(adapter)["Subject"], "[Hermes] legacy-job")
+        self.assertEqual(_last_msg(adapter)["Subject"], "[Hermes] ✅ legacy-job")
 
     def test_job_id_without_job_record_falls_back_to_header(self):
         adapter = _adapter()
@@ -95,7 +95,7 @@ class CronSubjectTests(unittest.TestCase):
             asyncio.run(adapter.send(
                 "me@example.com", "Cronjob Response: orphan-job\n---\nhello",
                 metadata={"job_id": "missing"}))
-        self.assertEqual(_last_msg(adapter)["Subject"], "[Hermes] orphan-job")
+        self.assertEqual(_last_msg(adapter)["Subject"], "[Hermes] ✅ orphan-job")
 
     def test_non_cron_reply_unchanged(self):
         adapter = _adapter()
@@ -114,14 +114,14 @@ class CronSubjectTests(unittest.TestCase):
             asyncio.run(adapter.send("me@example.com", "Cronjob Response: j\n---\nx",
                                      metadata={"job_id": "jid"}))
         subject = _last_msg(adapter)["Subject"]
-        self.assertRegex(subject, r"^Digest \d{4}-\d{2}-\d{2}$")
+        self.assertRegex(subject, r"^✅ Digest \d{4}-\d{2}-\d{2}$")
 
     def test_template_placeholders(self):
         adapter = _adapter(subject_template="{name}:{id}")
         with patch.object(plugin, "_cron_job", return_value={"name": "my-job"}):
             asyncio.run(adapter.send("me@example.com", "Cronjob Response: my-job\n---\nx",
                                      metadata={"job_id": "job-9"}))
-        self.assertEqual(_last_msg(adapter)["Subject"], "my-job:job-9")
+        self.assertEqual(_last_msg(adapter)["Subject"], "✅ my-job:job-9")
 
     def test_header_injection_is_collapsed(self):
         adapter = _adapter()
@@ -132,7 +132,7 @@ class CronSubjectTests(unittest.TestCase):
         msg = _last_msg(adapter)
         self.assertIsNone(msg["Bcc"])
         self.assertNotIn("\n", msg["Subject"])
-        self.assertEqual(msg["Subject"], "Ok Bcc: evil@example.com")
+        self.assertEqual(msg["Subject"], "✅ Ok Bcc: evil@example.com")
 
     def test_non_ascii_subject_serializes(self):
         adapter = _adapter()
@@ -140,7 +140,7 @@ class CronSubjectTests(unittest.TestCase):
             asyncio.run(adapter.send("me@example.com", "Cronjob Response: 每日报告\n---\nx",
                                      metadata={"job_id": "j"}))
         msg = _last_msg(adapter)
-        self.assertEqual(msg["Subject"], "[Hermes] 每日报告")
+        self.assertEqual(msg["Subject"], "[Hermes] ✅ 每日报告")
         raw = msg.as_string()
         self.assertIn("=?utf-8?", raw)
 
@@ -190,9 +190,12 @@ class CronSubjectTests(unittest.TestCase):
         self.assertIn("text/plain", types)
         self.assertEqual(types.count("text/html"), 1)
         html = _html_body(msg)
-        self.assertIn(f'<a href="{url.replace("&", "&amp;")}" style="color:#1a73e8;text-decoration:underline;word-break:break-all">{url.replace("&", "&amp;")}</a>。', html)
-        self.assertIn("https://example.com/a?x=1&amp;y=2</a>", html)
-        self.assertIn("<br>", html)
+        escaped = url.replace("&", "&amp;")
+        self.assertIn(f'<a style="color:#3791f5;text-decoration:underline;word-break:break-all;" href="{escaped}">{escaped}</a>。', html)
+        self.assertIn('href="https://example.com/a?x=1&amp;y=2"', html)
+        self.assertIn("任务成功", html)
+        self.assertIn("✅", html)
+        self.assertNotIn("Cronjob Response:", html)
         self.assertIn(url, _plain_body(msg))
 
     def test_non_cron_body_is_html_and_escapes_markup(self):
@@ -235,7 +238,7 @@ class CronSubjectTests(unittest.TestCase):
             asyncio.run(adapter.send_document("me@example.com", path, caption="",
                                               metadata={"notify": True}))
             msg = adapter._smtp_send.call_args_list[-1].args[0]
-            self.assertEqual(msg["Subject"], "[Hermes] report-job")
+            self.assertEqual(msg["Subject"], "[Hermes] ✅ report-job")
             self.assertEqual(msg["In-Reply-To"], res.message_id)
             self.assertTrue(msg.is_multipart())
             part = next(p for p in msg.walk() if p.get_filename())
@@ -307,7 +310,7 @@ class CronSubjectTests(unittest.TestCase):
             asyncio.run(adapter.send_multiple_images(
                 "me@example.com", [(f"file://{quote(path)}", "")], metadata={"notify": True}))
             msg = adapter._smtp_send.call_args_list[-1].args[0]
-            self.assertEqual(msg["Subject"], "[Hermes] batch-job")
+            self.assertEqual(msg["Subject"], "[Hermes] ✅ batch-job")
             self.assertEqual(msg["In-Reply-To"], res.message_id)
             self.assertTrue(any(p.get_filename() for p in msg.walk()))
         finally:
@@ -317,7 +320,132 @@ class CronSubjectTests(unittest.TestCase):
         with patch.object(plugin, "_cron_job", return_value=None), \
                 patch.object(plugin, "_context_cron_job", return_value={"id": "ctx-id", "name": "ctx-job"}):
             self.assertEqual(plugin.resolve_subject("[Hermes] {name}", content="", metadata={}),
-                             "[Hermes] ctx-job")
+                             "✅ [Hermes] ctx-job")
+
+
+class TemplateTests(unittest.TestCase):
+    def _custom(self, tmp, name, body):
+        path = Path(tmp) / f"{name}.html"
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    def test_markers_parse_both_orders_and_ignore_unsafe_names(self):
+        subj, tmpl, body = plugin.extract_markers(
+            "[[template: report]]\n[[subject: 我的标题]]\n正文")
+        self.assertEqual(subj, "我的标题")
+        self.assertEqual(tmpl, "report")
+        self.assertEqual(body, "正文")
+        subj, tmpl, body = plugin.extract_markers(
+            "[[ subject : 标题 ]]\n[[template: ../evil]]\n正文")
+        self.assertEqual(subj, "标题")
+        self.assertIsNone(tmpl)
+        self.assertEqual(body, "正文")
+
+    def test_status_detection(self):
+        t = plugin._template
+        self.assertIsNotNone(t)
+        self.assertEqual(t.detect_status("Cronjob Response: j\n---\n✅ 完成"), "success")
+        self.assertEqual(
+            t.detect_status("Cronjob Response: j\n---\n⚠️ Cron 'j' failed: boom"), "failed")
+        self.assertEqual(
+            t.detect_status("⚠️ Cron 'j' failed: boom\n\nTo stop or manage this job, send me a new message"), "failed")
+        self.assertEqual(t.detect_status("just a chat reply"), "unknown")
+
+    def test_markdown_tables_code_and_sanitization(self):
+        t = plugin._template
+        html = t.markdown_to_html(
+            "| 列 | 值 |\n|---|---|\n| a | 1 |\n\n```js\nconst x = 1;\n```\n\n"
+            "<script>alert(1)</script> [坏](javascript:alert(1)) [好](https://example.com)")
+        self.assertIn("<table", html)
+        self.assertIn("<td", html)
+        self.assertIn("<pre", html)
+        self.assertIn("language-js", html)
+        self.assertNotIn("<script", html.lower())
+        self.assertNotIn("javascript:", html.lower())
+        self.assertIn('href="https://example.com"', html)
+
+    def test_failed_cron_mail_uses_red_cross_and_failed_template(self):
+        adapter = _adapter()
+        with patch.object(plugin, "_cron_job", return_value={"name": "ddns"}):
+            asyncio.run(adapter.send(
+                "me@example.com",
+                "Cronjob Response: ddns\n---\n⚠️ Cron 'ddns' failed: script exited with code 1",
+                metadata={"job_id": "j-fail"}))
+        msg = _last_msg(adapter)
+        self.assertEqual(msg["Subject"], "[Hermes] ❌ ddns")
+        html = _html_body(msg)
+        self.assertIn("任务失败", html)
+        self.assertIn("❌", html)
+        self.assertNotIn("任务成功", html)
+
+    def test_explicit_template_marker_and_job_field(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            self._custom(tmp, "brand", "<html><body>BRAND {{ title }} {{ icon }} {{ name }} {{ content }}</body></html>")
+            adapter = _adapter(template_dir=tmp)
+            res = asyncio.run(adapter.send(
+                "friend@example.com", "[[subject: 周报]]\n[[template: brand]]\n**正文**"))
+            self.assertTrue(res.success)
+            html = _html_body(adapter._smtp_send.call_args.args[0])
+            self.assertIn("BRAND", html)
+            self.assertIn("<strong", html)
+            self.assertIn("周报", html)
+            adapter2 = _adapter(template_dir=tmp)
+            with patch.object(plugin, "_cron_job",
+                              return_value={"name": "j", "email_template": "brand"}):
+                asyncio.run(adapter2.send(
+                    "me@example.com", "Cronjob Response: j\n---\n内容",
+                    metadata={"job_id": "j1"}))
+            msg = adapter2._smtp_send.call_args.args[0]
+            self.assertEqual(msg["Subject"], "[Hermes] ✅ j")
+            self.assertIn("BRAND", _html_body(msg))
+            self.assertIn("任务成功", _html_body(msg))
+
+    def test_broken_template_falls_back_to_inline_renderer(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            self._custom(tmp, "broken", "{% if %}oops")
+            adapter = _adapter(default_template="broken", template_dir=tmp)
+            with patch.object(plugin, "_cron_job", return_value=None):
+                res = asyncio.run(adapter.send("friend@example.com", "plain hello"))
+            self.assertTrue(res.success)
+            html = _html_body(adapter._smtp_send.call_args.args[0])
+            self.assertIn("plain hello", html)
+            self.assertNotIn("oops", html)
+
+    def test_status_template_variants_exist_and_default_used_for_plain_send(self):
+        t = plugin._template
+        success = t.render_email_html("## 结果\n\n完成", status="success", job_name="任务甲",
+                                      job_id="j1", subject="")
+        failed = t.render_email_html("⚠️ 失败", status="failed", job_name="任务乙",
+                                     job_id="j2", subject="")
+        plain = t.render_email_html("普通通知", status="unknown", subject="周报标题")
+        self.assertIn("任务成功", success)
+        self.assertIn("✅", success)
+        self.assertIn("任务甲", success)
+        self.assertIn("<h2", success)
+        self.assertIn("任务失败", failed)
+        self.assertIn("❌", failed)
+        self.assertIn("周报标题", plain)
+        self.assertNotIn("任务成功", plain)
+
+    def test_register_passes_template_settings(self):
+        captured = {}
+
+        class FakeCtx:
+            def get_config(self, key, default=None):
+                return {"template": "brand", "template_dir": "/tmp/et"}.get(key, default)
+
+            def register_platform(self, **fields):
+                captured.update(fields)
+
+        with patch.object(plugin, "self_check", return_value=(True, "")), \
+                patch.object(plugin, "_mark_ok"):
+            plugin.register(FakeCtx())
+        with patch.dict(os.environ, ENV, clear=False):
+            adapter = captured["adapter_factory"](PlatformConfig(enabled=True, extra={}))
+        self.assertEqual(adapter._default_template, "brand")
+        self.assertEqual(adapter._template_dir, "/tmp/et")
 
 
 class NotifyTests(unittest.TestCase):
@@ -448,7 +576,7 @@ class StandaloneTests(unittest.TestCase):
                 "me@example.com",
                 "Cronjob Response: standalone-job\n(job_id: s1)\n---\nbody"))
         self.assertTrue(res.get("success"))
-        self.assertEqual(sent["msg"]["Subject"], "[Hermes] standalone-job")
+        self.assertEqual(sent["msg"]["Subject"], "✅ [Hermes] standalone-job")
 
     def test_standalone_subject_marker(self):
         sent = {}
