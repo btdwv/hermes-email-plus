@@ -50,6 +50,17 @@ def _last_msg(adapter):
     return adapter._smtp_send.call_args.args[0]
 
 
+def _content_types(msg):
+    return [part.get_content_type() for part in msg.walk()]
+
+
+def _html_body(msg):
+    for part in msg.walk():
+        if part.get_content_type() == "text/html":
+            return part.get_payload(decode=True).decode("utf-8", "replace")
+    raise AssertionError("message has no text/html part")
+
+
 class CronSubjectTests(unittest.TestCase):
     def test_job_id_subject_and_fresh_thread(self):
         adapter = _adapter()
@@ -157,10 +168,108 @@ class CronSubjectTests(unittest.TestCase):
         self.assertEqual(subj, "My Title")
         self.assertEqual(body, "line1")
 
+    def test_cron_body_is_html_with_clickable_links(self):
+        adapter = _adapter()
+        url = "hermes://open/prompt-link?text=abc&k=key"
+        with patch.object(plugin, "_cron_job", return_value={"name": "links"}):
+            asyncio.run(adapter.send(
+                "me@example.com",
+                f"Cronjob Response: links\n---\n打开 {url}。\nhttps://example.com/a?x=1&y=2",
+                metadata={"job_id": "links"}))
+        msg = _last_msg(adapter)
+        types = _content_types(msg)
+        self.assertIn("text/html", types)
+        self.assertNotIn("text/plain", types)
+        html = _html_body(msg)
+        self.assertIn(f'<a href="{url.replace("&", "&amp;")}" style="color:#1a73e8;text-decoration:underline;word-break:break-all">{url.replace("&", "&amp;")}</a>。', html)
+        self.assertIn("https://example.com/a?x=1&amp;y=2</a>", html)
+        self.assertIn("<br>", html)
+
+    def test_non_cron_body_is_html_and_escapes_markup(self):
+        adapter = _adapter()
+        adapter._thread_context["friend@example.com"] = {"subject": "Hello", "message_id": "<orig@example.com>"}
+        with patch.object(plugin, "_cron_job", return_value=None):
+            asyncio.run(adapter.send("friend@example.com", "hello <world> & friends"))
+        msg = _last_msg(adapter)
+        types = _content_types(msg)
+        self.assertIn("text/html", types)
+        self.assertNotIn("text/plain", types)
+        self.assertIn("hello &lt;world&gt; &amp; friends", _html_body(msg))
+
+    def test_render_html_body_keeps_trailing_punctuation_outside_link(self):
+        html = plugin.render_html_body("见（https://example.com/doc）和 https://example.com/path。")
+        self.assertIn('href="https://example.com/doc"', html)
+        self.assertIn("</a>）和 ", html)
+        self.assertIn('href="https://example.com/path"', html)
+        self.assertIn("</a>。", html)
+
     def test_self_check_passes_on_current_bundled_adapter(self):
         ok, detail = plugin.self_check()
         self.assertTrue(ok, detail)
         self.assertEqual(detail, "")
+
+
+    def test_attachment_followup_reuses_subject_and_threads(self):
+        import tempfile
+        adapter = _adapter()
+        with patch.object(plugin, "_cron_job", return_value={"name": "report-job"}):
+            res = asyncio.run(adapter.send("me@example.com", "Cronjob Response: report-job\n---\nbody",
+                                           metadata={"job_id": "jid"}))
+        first = adapter._smtp_send.call_args_list[-1].args[0]
+        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as fh:
+            fh.write(b"attachment body")
+            path = fh.name
+        try:
+            asyncio.run(adapter.send_document("me@example.com", path, caption=""))
+            msg = adapter._smtp_send.call_args_list[-1].args[0]
+            self.assertEqual(msg["Subject"], "[Hermes] report-job")
+            self.assertEqual(msg["In-Reply-To"], res.message_id)
+            self.assertTrue(msg.is_multipart())
+            self.assertTrue(any(p.get_filename() for p in msg.walk()))
+        finally:
+            os.unlink(path)
+
+    def test_send_image_file_uses_subject_marker(self):
+        import tempfile
+        adapter = _adapter()
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as fh:
+            fh.write(b"\x89PNG\r\n")
+            path = fh.name
+        try:
+            res = asyncio.run(adapter.send_image_file(
+                "me@example.com", path, caption="[[subject: 图片标题]]\n图片说明"))
+            msg = adapter._smtp_send.call_args_list[-1].args[0]
+            self.assertTrue(res.success)
+            self.assertEqual(msg["Subject"], "图片标题")
+            self.assertTrue(any(p.get_filename() for p in msg.walk()))
+        finally:
+            os.unlink(path)
+
+    def test_send_multiple_images_uses_cached_subject(self):
+        import tempfile
+        from urllib.parse import quote
+        adapter = _adapter()
+        with patch.object(plugin, "_cron_job", return_value={"name": "batch-job"}):
+            res = asyncio.run(adapter.send("me@example.com", "Cronjob Response: batch-job\n---\nbody",
+                                           metadata={"job_id": "jid"}))
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as fh:
+            fh.write(b"\x89PNG\r\n")
+            path = fh.name
+        try:
+            asyncio.run(adapter.send_multiple_images(
+                "me@example.com", [(f"file://{quote(path)}", "")]))
+            msg = adapter._smtp_send.call_args_list[-1].args[0]
+            self.assertEqual(msg["Subject"], "[Hermes] batch-job")
+            self.assertEqual(msg["In-Reply-To"], res.message_id)
+            self.assertTrue(any(p.get_filename() for p in msg.walk()))
+        finally:
+            os.unlink(path)
+
+    def test_resolve_subject_uses_cron_context_when_metadata_lacks_job_id(self):
+        with patch.object(plugin, "_cron_job", return_value=None), \
+                patch.object(plugin, "_context_cron_job", return_value={"id": "ctx-id", "name": "ctx-job"}):
+            self.assertEqual(plugin.resolve_subject("[Hermes] {name}", content="", metadata={}),
+                             "[Hermes] ctx-job")
 
 
 class NotifyTests(unittest.TestCase):
@@ -247,6 +356,24 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("email-cron-subject", sections)
         self.assertIn("[[subject:", sections["email-cron-subject"])
 
+    def test_register_enables_standalone_media_policy(self):
+        captured = {}
+
+        class FakeCtx:
+            def get_config(self, key, default=None):
+                return default
+
+            def register_platform(self, **fields):
+                captured.update(fields)
+
+        with patch.object(plugin, "self_check", return_value=(True, "")), \
+                patch.object(plugin, "_mark_ok"):
+            plugin.register(FakeCtx())
+        policy = captured.get("standalone_send")
+        self.assertIsNotNone(policy)
+        self.assertTrue(policy.media)
+        self.assertTrue(policy.text_direct)
+
 
 class StandaloneTests(unittest.TestCase):
     def test_standalone_uses_cron_header_subject(self):
@@ -298,6 +425,42 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(sent["msg"]["Subject"], "手动主题")
         self.assertIn("hello", plugin._message_text(sent["msg"]))
         self.assertNotIn("[[subject", plugin._message_text(sent["msg"]))
+        self.assertEqual(_content_types(sent["msg"]), ["text/html"])
+
+    def test_standalone_attaches_media_with_subject(self):
+        import tempfile
+        sent = {}
+
+        class FakeServer:
+            def login(self, *a, **k):
+                pass
+
+            def send_message(self, msg):
+                sent["msg"] = msg
+
+            def quit(self):
+                pass
+
+        sender = plugin._make_standalone_send("[Hermes] {name}")
+        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as fh:
+            fh.write(b"attachment body")
+            path = fh.name
+        try:
+            with patch.dict(os.environ, ENV, clear=False), \
+                    patch.object(email_base, "_open_smtp", side_effect=lambda *a, **k: FakeServer()):
+                res = asyncio.run(sender(
+                    PlatformConfig(enabled=True, extra={"address": "me@example.com"}),
+                    "friend@example.com", "[[subject: 带附件主题]]\n正文",
+                    media_files=[(path, False)]))
+            self.assertTrue(res.get("success"))
+            msg = sent["msg"]
+            self.assertEqual(msg["Subject"], "带附件主题")
+            self.assertTrue(msg.is_multipart())
+            names = [p.get_filename() for p in msg.walk() if p.get_filename()]
+            self.assertIn(Path(path).name, names)
+            self.assertIn("正文", plugin._message_text(msg))
+        finally:
+            os.unlink(path)
 
     def test_standalone_plain_message_keeps_default_subject(self):
         sent = {}

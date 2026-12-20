@@ -1,11 +1,14 @@
 name: email-cron-subject
 label: Email Cron Subject
 kind: platform
-version: 0.1.0
+version: 0.2.0
 description: >
-  Override the bundled Email gateway adapter so cron deliveries get a real,
-  per-job Subject header (e.g. "[Hermes] <job name>") instead of the fixed
-  "Hermes Agent" / "Re: ..." subject. Keeps inbound parsing, replies,
-  authorization, threading and attachments on the bundled adapter.
+  Override the bundled Email gateway adapter so outbound mail gets real
+  Subject headers: per-job subjects for cron deliveries, explicit
+  [[subject: ...]] markers for agent-sent mail, attachment mails that keep the
+  same subject and thread, HTML bodies with clickable links, and a startup
+  compatibility self-check that falls back to the bundled adapter on mismatch.
+  Keeps inbound parsing, replies, authorization, threading and TLS on the
+  bundled adapter.
 author: local
 requires_hermes: ">=0.21"

@@ -18,12 +18,15 @@ Subject resolution order (per cron delivery):
 from __future__ import annotations
 
 import asyncio
+import html as _html
 import inspect
 import logging
 import re
 import smtplib
 import threading
+import time
 import uuid
+from pathlib import Path
 from typing import Any, Optional
 
 from plugins.platforms.email import adapter as email_base
@@ -49,6 +52,57 @@ _PROMPT_HINT = (
     "该行会成为真正的邮件主题并从正文移除；不写则沿用默认标题。"
     "适用于 `hermes send --to email:...` 和邮件回复。"
 )
+
+_URL_RE = re.compile(r"(?:https?|hermes)://[A-Za-z0-9\-._~:/?#@!$&()*+,;=%\[\]]+")
+_TRAILING_PUNCT = ".,;:!?。，；：！？、"
+_CLOSING_BRACKETS = {")": "(", "]": "[", "}": "{", ">": "<"}
+
+
+def _split_url_trailing(url: str) -> tuple[str, str]:
+    """Separate sentence punctuation from the end of a matched URL."""
+    trailing: list[str] = []
+    while url:
+        ch = url[-1]
+        if ch in _TRAILING_PUNCT:
+            trailing.append(ch)
+            url = url[:-1]
+            continue
+        if ch in _CLOSING_BRACKETS:
+            opener = _CLOSING_BRACKETS[ch]
+            if url.count(ch) > url.count(opener):
+                trailing.append(ch)
+                url = url[:-1]
+                continue
+        break
+    return url, "".join(reversed(trailing))
+
+
+def _linkify_line(line: str) -> str:
+    out: list[str] = []
+    pos = 0
+    for match in _URL_RE.finditer(line):
+        out.append(_html.escape(line[pos:match.start()], quote=False))
+        url, trailing = _split_url_trailing(match.group(0))
+        if url:
+            href = _html.escape(url, quote=True)
+            out.append(
+                f'<a href="{href}" style="color:#1a73e8;text-decoration:underline;'
+                f'word-break:break-all">{href}</a>'
+            )
+        out.append(_html.escape(trailing, quote=False))
+        pos = match.end()
+    out.append(_html.escape(line[pos:], quote=False))
+    return "".join(out)
+
+
+def render_html_body(text: str) -> str:
+    """Render the outbound plain-text body as HTML; links stay clickable."""
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    body = "<br>".join(_linkify_line(line) for line in raw.split("\n"))
+    return (
+        '<div style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Arial,sans-serif;'
+        f'font-size:14px;line-height:1.6;color:#222">{body}</div>'
+    )
 
 
 def _clean_subject(text: Any) -> str:
@@ -95,10 +149,35 @@ def _cron_job(job_id: str) -> Optional[dict]:
         return None
 
 
+def _context_cron_job() -> Optional[dict]:
+    """Job running in this context (cron delivery), usable when metadata omits job_id."""
+    try:
+        from cron.execution_identity import _current_cron_execution_job, current_cron_execution
+        job = _current_cron_execution_job()
+        if isinstance(job, dict) and (job.get("name") or job.get("id")):
+            return job
+        execution = current_cron_execution()
+        if execution is not None:
+            return {"id": execution.job_id, "name": execution.job_name}
+    except Exception:
+        pass
+    return None
+
+
 def resolve_subject(template: str, *, content: str, metadata: Optional[dict]) -> Optional[str]:
     """Return a subject for cron-shaped sends, or None to keep bundled behaviour."""
     job_id = str((metadata or {}).get("job_id") or "").strip()
     job = _cron_job(job_id)
+    if job is None:
+        ctx_job = _context_cron_job()
+        if ctx_job is not None:
+            job = ctx_job
+            if not job_id:
+                job_id = str(ctx_job.get("id") or ctx_job.get("job_id") or "").strip()
+            if not job.get("name") and job_id:
+                looked_up = _cron_job(job_id)
+                if looked_up is not None:
+                    job = looked_up
     name = str((job or {}).get("name") or "").strip()
     if not name and content:
         match = _CRON_HEADER_RE.search(content[:2000])
@@ -112,13 +191,16 @@ def resolve_subject(template: str, *, content: str, metadata: Optional[dict]) ->
     return subject or None
 
 
-def _run_with_subject(subject: str, fn, *args, **kwargs):
+def _run_with_subject(subject: str, fn, *args, parent_msg_id: Optional[str] = None, **kwargs):
     previous = getattr(_SUBJECT_TLS, "subject", None)
+    previous_parent = getattr(_SUBJECT_TLS, "parent_msg_id", None)
     _SUBJECT_TLS.subject = subject
+    _SUBJECT_TLS.parent_msg_id = parent_msg_id
     try:
         return fn(*args, **kwargs)
     finally:
         _SUBJECT_TLS.subject = previous
+        _SUBJECT_TLS.parent_msg_id = previous_parent
 
 
 class EmailCronSubjectAdapter(email_base.EmailAdapter):
@@ -127,9 +209,45 @@ class EmailCronSubjectAdapter(email_base.EmailAdapter):
     def __init__(self, config, subject_template: str = DEFAULT_SUBJECT_TEMPLATE):
         super().__init__(config)
         self._subject_template = str(subject_template or DEFAULT_SUBJECT_TEMPLATE)
+        # chat_id -> (subject, message_id, timestamp) of the last custom-subject mail.
+        # Cron delivers attachments as separate adapter calls without job metadata;
+        # the follow-up attachment mail reuses this subject and threads under it.
+        self._recent_subjects: dict[str, tuple[str, Optional[str], float]] = {}
+        self._recent_subject_ttl = 180.0
 
     def _subject_for(self, content: str, metadata: Optional[dict]) -> Optional[str]:
         return resolve_subject(self._subject_template, content=content or "", metadata=metadata)
+
+    def _remember_subject(self, chat_id: str, subject: str, message_id: Optional[str]) -> None:
+        now = time.time()
+        self._recent_subjects[chat_id] = (subject, message_id, now)
+        if len(self._recent_subjects) > 50:
+            self._recent_subjects = {k: v for k, v in self._recent_subjects.items()
+                                     if now - v[2] <= self._recent_subject_ttl}
+
+    def _cached_subject(self, chat_id: str) -> tuple[Optional[str], Optional[str]]:
+        entry = self._recent_subjects.get(chat_id)
+        if not entry:
+            return None, None
+        subject, message_id, ts = entry
+        if time.time() - ts > self._recent_subject_ttl:
+            self._recent_subjects.pop(chat_id, None)
+            return None, None
+        return subject, message_id
+
+    def _media_subject(self, chat_id: str, content: str,
+                       metadata: Optional[dict]) -> tuple[Optional[str], str, Optional[str]]:
+        """Resolve subject for an attachment-bearing send (no cron body to inspect)."""
+        marker_subject, body = extract_subject_marker(content or "")
+        if marker_subject:
+            return marker_subject, body, None
+        subject = self._subject_for(body, metadata)
+        if subject:
+            return subject, body, None
+        cached_subject, cached_message_id = self._cached_subject(chat_id)
+        if cached_subject:
+            return cached_subject, body, cached_message_id
+        return None, body, None
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[dict[str, Any]] = None) -> "email_base.SendResult":
@@ -139,24 +257,41 @@ class EmailCronSubjectAdapter(email_base.EmailAdapter):
             return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
         job_id = str((metadata or {}).get("job_id") or "")
         logger.info("[EmailCronSubject] outbound subject=%r job_id=%s", subject, job_id or "-")
-        return await self._run_send(
+        result = await self._run_send(
             _run_with_subject, (subject, self._send_email, chat_id, body, reply_to),
             "[Email] Send failed to %s: %s", chat_id,
         )
+        if getattr(result, "success", False):
+            self._remember_subject(chat_id, subject, getattr(result, "message_id", None))
+        return result
 
     def _new_reply(self, to_addr: str, body: str, reply_to_msg_id: Optional[str] = None, *,
                    attach_empty_body: bool = False):
         subject = getattr(_SUBJECT_TLS, "subject", None)
         if not subject:
-            return super()._new_reply(to_addr, body, reply_to_msg_id, attach_empty_body=attach_empty_body)
-        # Cron mail is a fresh top-level message: no Re: prefix and no threading headers.
+            msg, msg_id, resolved_subject = super()._new_reply(
+                to_addr, body, reply_to_msg_id, attach_empty_body=attach_empty_body)
+            if body or attach_empty_body:
+                parts = msg.get_payload()
+                if isinstance(parts, list):
+                    for index, part in enumerate(parts):
+                        if getattr(part, "get_content_type", lambda: "")() == "text/plain":
+                            parts[index] = email_base.MIMEText(render_html_body(body), "html", "utf-8")
+                            break
+            return msg, msg_id, resolved_subject
+        # Cron mail is a fresh message: no Re: prefix.  Attachment mails carry the same
+        # subject and thread under the cron text mail via the cached parent Message-ID.
         msg = email_base.MIMEMultipart()
         msg_id = f"<hermes-{uuid.uuid4().hex[:12]}@{self._message_id_domain()}>"
-        for key, value in (("From", self._address), ("To", to_addr), ("Subject", subject),
-                           ("Date", email_base.formatdate(localtime=True)), ("Message-ID", msg_id)):
+        headers = [("From", self._address), ("To", to_addr), ("Subject", subject),
+                   ("Date", email_base.formatdate(localtime=True)), ("Message-ID", msg_id)]
+        parent_id = getattr(_SUBJECT_TLS, "parent_msg_id", None) or reply_to_msg_id
+        if parent_id:
+            headers += [("In-Reply-To", parent_id), ("References", parent_id)]
+        for key, value in headers:
             msg[key] = value
         if body or attach_empty_body:
-            msg.attach(email_base.MIMEText(body, "plain", "utf-8"))
+            msg.attach(email_base.MIMEText(render_html_body(body), "html", "utf-8"))
         return msg, msg_id, subject
 
     async def send_image(self, chat_id: str, image_url: str, caption: Optional[str] = None,
@@ -164,6 +299,75 @@ class EmailCronSubjectAdapter(email_base.EmailAdapter):
         """Keep bundled behaviour but forward metadata so cron context is not dropped."""
         return await self.send(chat_id, f"{caption or ''}\n\nImage: {image_url}".strip(),
                                reply_to=reply_to, metadata=metadata)
+
+    async def send_document(self, chat_id: str, file_path: str, caption: Optional[str] = None,
+                            file_name: Optional[str] = None, reply_to: Optional[str] = None,
+                            metadata: Optional[dict[str, Any]] = None, **kwargs):
+        """Attachment mail: reuse the cron/custom subject and thread under the text mail."""
+        subject, body, parent_id = self._media_subject(chat_id, caption or "", metadata)
+        if not subject:
+            return await super().send_document(chat_id, file_path, caption=caption, file_name=file_name,
+                                               reply_to=reply_to, metadata=metadata, **kwargs)
+        logger.info("[EmailCronSubject] attachment subject=%r file=%s", subject, Path(file_path).name)
+
+        def _send():
+            return _run_with_subject(subject, self._send_email_with_attachment,
+                                     chat_id, body, file_path, file_name, reply_to,
+                                     parent_msg_id=parent_id)
+
+        return await self._run_send(_send, (), "[Email] Send document failed: %s")
+
+    async def send_image_file(self, chat_id: str, image_path: str, caption: Optional[str] = None,
+                              reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
+                              **kwargs):
+        """Local image attachment: the bundled email adapter has no native implementation."""
+        return await self.send_document(chat_id=chat_id, file_path=image_path, caption=caption,
+                                        reply_to=reply_to, metadata=metadata, **kwargs)
+
+    async def send_multiple_images(self, chat_id: str, images: list[tuple[str, str]],
+                                   metadata: Optional[dict[str, Any]] = None, human_delay: float = 0.0):
+        """Bundled batching plus the same custom subject for image batches."""
+        if not images:
+            return email_base.SendResult(success=False, error="no images to send")
+        subject, _, parent_id = self._media_subject(chat_id, "", metadata)
+        if not subject:
+            return await super().send_multiple_images(chat_id, images, metadata=metadata, human_delay=human_delay)
+        from urllib.parse import unquote as _unquote
+        body_parts, local_paths = [], []
+        for image_url, alt_text in images:
+            if alt_text:
+                body_parts.append(alt_text)
+            if not image_url.startswith("file://"):
+                body_parts.append(email_base.t("platform.email.image_line", url=image_url))
+            elif Path(local_path := _unquote(image_url[7:])).exists():
+                local_paths.append(local_path)
+            else:
+                logger.warning("[Email] Skipping missing image: %s", local_path)
+        if not local_paths and not body_parts:
+            return email_base.SendResult(success=False, error="no valid images in batch")
+        body = "\n\n".join(body_parts)
+
+        def _send():
+            return _run_with_subject(subject, self._send_email_with_attachments,
+                                     chat_id, body, local_paths, parent_msg_id=parent_id)
+
+        logger.info("[EmailCronSubject] images subject=%r count=%d", subject, len(local_paths))
+        return await self._run_send(_send, (), "[Email] Multi-image send failed: %s")
+
+
+def _attachable_paths(media_files) -> list[Path]:
+    paths: list[Path] = []
+    for item in media_files or []:
+        raw = item[0] if isinstance(item, (tuple, list)) else item
+        try:
+            path = Path(str(raw))
+        except Exception:
+            continue
+        if path.exists():
+            paths.append(path)
+        else:
+            logger.warning("[EmailCronSubject] skipping missing attachment %s", raw)
+    return paths
 
 
 def _make_standalone_send(template: str):
@@ -188,7 +392,14 @@ def _make_standalone_send(template: str):
             marker_subject, body = extract_subject_marker(message or "")
             subject = marker_subject or resolve_subject(template, content=body, metadata=None) \
                 or email_base.t("platform.email.standalone_subject")
-            msg = email_base.MIMEText(body, "plain", "utf-8")
+            attachments = _attachable_paths(media_files)
+            if attachments:
+                msg = email_base.MIMEMultipart()
+                msg.attach(email_base.MIMEText(render_html_body(body), "html", "utf-8"))
+                for path in attachments:
+                    email_base._attach_file(msg, path, path.name)
+            else:
+                msg = email_base.MIMEText(render_html_body(body), "html", "utf-8")
             for key, value in (("From", address), ("To", chat_id), ("Subject", subject),
                                ("Date", email_base.formatdate(localtime=True))):
                 msg[key] = value
@@ -204,7 +415,8 @@ def _make_standalone_send(template: str):
                     server.quit()
                 except Exception:
                     server.close()
-            logger.info("[EmailCronSubject] standalone mail subject=%r", subject)
+            logger.info("[EmailCronSubject] standalone mail subject=%r attachments=%d",
+                        subject, len(attachments))
             return {"success": True, "platform": "email", "chat_id": chat_id}
         except Exception as exc:
             try:
@@ -219,7 +431,7 @@ def _make_standalone_send(template: str):
 _REQUIRED_BASE_SYMBOLS = (
     "EmailAdapter", "register", "MIMEMultipart", "MIMEText", "formatdate", "t",
     "send_error", "_get_secret", "_esecret_int", "_normalize_security", "_esecret_bool",
-    "is_truthy_value", "_open_smtp", "_tls_context",
+    "is_truthy_value", "_open_smtp", "_tls_context", "_attach_file",
 )
 _REQUIRED_ADAPTER_METHODS = ("send", "_send_email", "_new_reply", "_message_id_domain", "_smtp_send")
 
@@ -267,7 +479,7 @@ def _base_contract_error() -> Optional[str]:
 def _message_text(msg) -> str:
     parts = []
     for part in (msg.walk() if msg.is_multipart() else [msg]):
-        if part.get_content_type() == "text/plain":
+        if part.get_content_type() in ("text/plain", "text/html"):
             payload = part.get_payload(decode=True) or b""
             parts.append(payload.decode("utf-8", "replace"))
     return "".join(parts)
@@ -296,6 +508,31 @@ async def _probe_async(template: str) -> bool:
         raise RuntimeError(f"cron subject mismatch: got {got!r}, want {want!r}")
     if captured[-1]["In-Reply-To"] is not None or captured[-1]["References"] is not None:
         raise RuntimeError("cron mail unexpectedly carries threading headers")
+    cron_message_id = getattr(result, "message_id", None)
+
+    # Attachment follow-up: must reuse the cron subject and thread under the text mail.
+    import os as _os
+    import tempfile as _tempfile
+    fd, tmp_path = _tempfile.mkstemp(prefix="ecs-probe-", suffix=".txt")
+    _os.close(fd)
+    try:
+        Path(tmp_path).write_text("probe attachment", encoding="utf-8")
+        before = len(captured)
+        result = await adapter.send_document("compat-probe@example.invalid", tmp_path, caption="")
+        if not getattr(result, "success", False) or len(captured) == before:
+            raise RuntimeError("attachment send returned failure")
+        attachment_msg = captured[-1]
+        if str(attachment_msg["Subject"]) != want:
+            raise RuntimeError(f"attachment subject mismatch: got {attachment_msg['Subject']!r}, want {want!r}")
+        if cron_message_id and attachment_msg["In-Reply-To"] != cron_message_id:
+            raise RuntimeError("attachment mail is not threaded under the cron text mail")
+        if not (attachment_msg.is_multipart() and any(p.get_filename() for p in attachment_msg.walk())):
+            raise RuntimeError("attachment missing from the MIME message")
+    finally:
+        try:
+            _os.unlink(tmp_path)
+        except OSError:
+            pass
 
     result = await adapter.send("compat-probe@example.invalid", "[[subject: compat-marker]]\nprobe body")
     if not getattr(result, "success", False):
@@ -371,6 +608,13 @@ def register(ctx) -> None:
     class _EmailRegistration:
         def register_platform(self, **fields):
             fields.update(adapter_factory=adapter_factory, standalone_sender_fn=standalone_send)
+            policy = fields.get("standalone_send")
+            if policy is not None:
+                try:
+                    from dataclasses import replace as _replace
+                    fields["standalone_send"] = _replace(policy, media=True)
+                except Exception:
+                    logger.debug("[EmailCronSubject] standalone media policy not updated", exc_info=True)
             return ctx.register_platform(**fields)
 
     try:
