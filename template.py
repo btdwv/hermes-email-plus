@@ -16,9 +16,11 @@ import html as _html
 import logging
 import os
 import re
+from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
+from urllib.parse import unquote, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -235,6 +237,12 @@ _URL_INLINE = re.compile(r"((?:https?|hermes)://[^\s<>\"']+)")
 _TRAILING_PUNCT = ".,;:!?。，；：！？、"
 _CLOSING_BRACKETS = {")": "(", "]": "[", "}": "{", ">": "<"}
 
+# Short display texts substituted for bare URLs, so percent-encoded deep links
+# and tokenized page addresses don't wrap across a whole paragraph.
+LINK_LABEL_PROMPT = "点此打开预填对话"
+LINK_LABEL_DEFAULT = "打开链接"
+_LINK_LABEL_MAX = 28
+
 
 def _split_url_trailing(url: str) -> tuple[str, str]:
     trailing: list[str] = []
@@ -252,15 +260,59 @@ def _split_url_trailing(url: str) -> tuple[str, str]:
     return url, "".join(reversed(trailing))
 
 
-def _linkify_markdown(text: str) -> str:
-    """Turn bare URLs into Markdown links (code spans/blocks and existing links untouched)."""
+def link_base_label(url: str) -> str:
+    """Short display label for one bare URL.
+
+    ``hermes://`` deep links read as a prompt-link action; http(s) pages use the
+    decoded last path segment when it looks like a file name; everything else
+    falls back to a generic label.
+    """
+    raw = str(url or "")
+    try:
+        parts = urlsplit(raw)
+        scheme = parts.scheme.lower()
+    except Exception:
+        return LINK_LABEL_DEFAULT
+    if scheme == "hermes":
+        return LINK_LABEL_PROMPT
+    if scheme not in ("http", "https"):
+        return LINK_LABEL_DEFAULT
+    segment = unquote(parts.path.rstrip("/").rsplit("/", 1)[-1])
+    if not segment or "." not in segment:
+        return LINK_LABEL_DEFAULT
+    if len(segment) > _LINK_LABEL_MAX:
+        segment = segment[: _LINK_LABEL_MAX - 1] + "…"
+    return segment
+
+
+class LinkLabeler:
+    """Label bare URLs of one email body; repeated labels get a running number."""
+
+    def __init__(self, urls: Iterable[str] = ()):
+        self._counts = Counter(link_base_label(url) for url in urls)
+        self._seen: Counter = Counter()
+
+    def label(self, url: str) -> str:
+        base = link_base_label(url)
+        if self._counts.get(base, 0) > 1:
+            self._seen[base] += 1
+            return f"{base} {self._seen[base]}"
+        return base
+
+
+def _rewrite_bare_urls(text: str, replace: Callable[[str, str], str]) -> str:
+    """Apply *replace(url, trailing_punct)* to every bare URL.
+
+    Code fences, inline code spans and existing ``[text](url)`` links are left
+    alone, so hand-written short links keep their own text.
+    """
     md_link = re.compile(r"!?\[[^\]\n]*\]\([^)\s]+(?:\s+[^)\n]*)?\)")
 
-    def _replace(match: re.Match) -> str:
+    def _apply(match: re.Match) -> str:
         url, trailing = _split_url_trailing(match.group(1))
         if not url:
             return match.group(0)
-        return f"[{url}]({url}){trailing}"
+        return replace(url, trailing)
 
     out: list[str] = []
     fenced = False
@@ -284,12 +336,39 @@ def _linkify_markdown(text: str) -> str:
 
             part = md_link.sub(_hold, part)
             part = re.sub(r"<((?:https?|hermes)://[^>\s]+)>", r"\1", part)
-            part = _URL_INLINE.sub(_replace, part)
+            part = _URL_INLINE.sub(_apply, part)
             for i, kept in enumerate(held):
                 part = part.replace(f"\x00{i}\x00", kept)
             parts[index] = part
         out.append("`".join(parts))
     return "\n".join(out)
+
+
+def _bare_urls(text: str) -> list[str]:
+    """Every bare URL that ``_rewrite_bare_urls`` would touch, in body order."""
+    found: list[str] = []
+
+    def _collect(url: str, trailing: str) -> str:
+        found.append(url)
+        return url + trailing
+
+    _rewrite_bare_urls(text, _collect)
+    return found
+
+
+def _escape_md_label(label: str) -> str:
+    return re.sub(r"([\\\[\]()*_`<>])", r"\\\1", label)
+
+
+def _linkify_markdown(text: str) -> str:
+    """Turn bare URLs into Markdown links with short display text."""
+    source = str(text or "")
+    labeler = LinkLabeler(_bare_urls(source))
+
+    def _replace(url: str, trailing: str) -> str:
+        return f"[{_escape_md_label(labeler.label(url))}]({url}){trailing}"
+
+    return _rewrite_bare_urls(source, _replace)
 
 
 def _neutralize_raw_html(text: str) -> str:
@@ -473,8 +552,22 @@ def _fallback(fallback: Optional[Callable[[str], str]], text: str) -> str:
     return simple_html_body(text)
 
 
+def plain_text_urls(text: str) -> list[str]:
+    """Bare URLs in plain text, in order of appearance (no code/link parsing)."""
+    urls: list[str] = []
+    for line in str(text or "").split("\n"):
+        for match in _URL_INLINE.finditer(line):
+            url, _ = _split_url_trailing(match.group(1))
+            if url:
+                urls.append(url)
+    return urls
+
+
 def simple_html_body(text: str) -> str:
     """Legacy single-style renderer (escaped lines, linkified URLs)."""
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    labeler = LinkLabeler(plain_text_urls(raw))
+
     def _linkify(line: str) -> str:
         out: list[str] = []
         pos = 0
@@ -483,14 +576,14 @@ def simple_html_body(text: str) -> str:
             url, trailing = _split_url_trailing(match.group(1))
             if url:
                 href = _html.escape(url, quote=True)
+                label = _html.escape(labeler.label(url), quote=False)
                 out.append(f'<a href="{href}" style="color:#1a73e8;text-decoration:underline;'
-                           f'word-break:break-all">{href}</a>')
+                           f'word-break:break-all">{label}</a>')
             out.append(_html.escape(trailing, quote=False))
             pos = match.end()
         out.append(_html.escape(line[pos:], quote=False))
         return "".join(out)
 
-    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
     body = "<br>".join(_linkify(line) for line in raw.split("\n"))
     return (
         '<div style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Arial,sans-serif;'

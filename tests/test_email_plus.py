@@ -191,8 +191,9 @@ class EmailPlusTests(unittest.TestCase):
         self.assertEqual(types.count("text/html"), 1)
         html = _html_body(msg)
         escaped = url.replace("&", "&amp;")
-        self.assertIn(f'<a style="color:#3791f5;text-decoration:underline;word-break:break-all;" href="{escaped}">{escaped}</a>。', html)
-        self.assertIn('href="https://example.com/a?x=1&amp;y=2"', html)
+        self.assertIn(f'<a style="color:#3791f5;text-decoration:underline;word-break:break-all;" href="{escaped}">点此打开预填对话</a>。', html)
+        self.assertIn('href="https://example.com/a?x=1&amp;y=2">打开链接</a>', html)
+        self.assertNotIn(f">{escaped}</a>", html)
         self.assertIn("任务成功", html)
         self.assertIn("✅", html)
         self.assertNotIn("Cronjob Response:", html)
@@ -217,6 +218,36 @@ class EmailPlusTests(unittest.TestCase):
         self.assertIn("</a>）和 ", html)
         self.assertIn('href="https://example.com/path"', html)
         self.assertIn("</a>。", html)
+
+    def test_link_labels_shorten_bare_urls(self):
+        tpl = plugin._template
+        url = "http://example.com:52802/p/tok/%E4%BD%93%E6%A3%80%E6%8A%A5%E5%91%8A.html"
+        html = tpl.markdown_to_html(
+            f"报告：{url}\n"
+            "链接：[报告页](https://example.com/keep.html) 与 `https://example.com/code?q=1`\n"
+            "hermes://open/prompt-link?text=abc&k=key")
+        self.assertIn(f'href="{url}">体检报告.html</a>', html)
+        self.assertIn('href="https://example.com/keep.html">报告页</a>', html)
+        self.assertIn(">https://example.com/code?q=1</code>", html)
+        self.assertIn(">点此打开预填对话</a>", html)
+        self.assertNotIn(f">{url}</a>", html)
+        self.assertNotIn("prompt-link?text=abc&amp;k=key</a>", html)
+
+    def test_link_labels_number_duplicates(self):
+        tpl = plugin._template
+        body = "https://example.com/a?x=1 和 https://example.com/b?x=2"
+        html = tpl.markdown_to_html(body)
+        self.assertIn('href="https://example.com/a?x=1">打开链接 1</a>', html)
+        self.assertIn('href="https://example.com/b?x=2">打开链接 2</a>', html)
+        # Fallback inline renderer stays in sync with the template renderer.
+        fb = plugin.render_html_body(body)
+        self.assertIn('href="https://example.com/a?x=1"', fb)
+        self.assertIn(">打开链接 1</a>", fb)
+        self.assertIn(">打开链接 2</a>", fb)
+        # Same file name twice also gets a running number.
+        second = tpl.markdown_to_html("https://a.example/x/r.html 与 https://b.example/y/r.html")
+        self.assertIn(">r.html 1</a>", second)
+        self.assertIn(">r.html 2</a>", second)
 
     def test_self_check_passes_on_current_bundled_adapter(self):
         ok, detail = plugin.self_check()

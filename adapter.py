@@ -144,7 +144,28 @@ def _split_url_trailing(url: str) -> tuple[str, str]:
     return url, "".join(reversed(trailing))
 
 
-def _linkify_line(line: str) -> str:
+def _plain_urls_for_labels(text: str) -> list[str]:
+    urls: list[str] = []
+    for line in str(text or "").split("\n"):
+        for match in _URL_RE.finditer(line):
+            url, _ = _split_url_trailing(match.group(0))
+            if url:
+                urls.append(url)
+    return urls
+
+
+def _labeler_for(text: str):
+    """Short-label assigner for the bare URLs in *text* (identity when unavailable)."""
+    if _template is not None and hasattr(_template, "LinkLabeler"):
+        try:
+            labeler = _template.LinkLabeler(_plain_urls_for_labels(text))
+            return labeler.label
+        except Exception:
+            logger.debug("[EmailPlus] link labels unavailable; showing raw URLs", exc_info=True)
+    return lambda url: url
+
+
+def _linkify_line(line: str, label_for=None) -> str:
     out: list[str] = []
     pos = 0
     for match in _URL_RE.finditer(line):
@@ -152,9 +173,10 @@ def _linkify_line(line: str) -> str:
         url, trailing = _split_url_trailing(match.group(0))
         if url:
             href = _html.escape(url, quote=True)
+            label = label_for(url) if label_for else url
             out.append(
                 f'<a href="{href}" style="color:#1a73e8;text-decoration:underline;'
-                f'word-break:break-all">{href}</a>'
+                f'word-break:break-all">{_html.escape(label, quote=False)}</a>'
             )
         out.append(_html.escape(trailing, quote=False))
         pos = match.end()
@@ -165,7 +187,8 @@ def _linkify_line(line: str) -> str:
 def render_html_body(text: str) -> str:
     """Render the outbound plain-text body as HTML; links stay clickable."""
     raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
-    body = "<br>".join(_linkify_line(line) for line in raw.split("\n"))
+    label_for = _labeler_for(raw)
+    body = "<br>".join(_linkify_line(line, label_for) for line in raw.split("\n"))
     return (
         '<div style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Arial,sans-serif;'
         f'font-size:14px;line-height:1.6;color:#222">{body}</div>'
