@@ -20,7 +20,7 @@
       {{ content }}
     </div>
     <div style="margin-top:16px;padding:0 4px;font-size:12px;color:#a0aec0;line-height:1.7;">
-      由 Hermes Agent 发送{% if job_name %} · 任务：{{ job_name }}{% endif %}{% if job_id %} · 编号：{{ job_id }}{% endif %} · {{ datetime }}
+      {{ footer_text }}{% if job_name %} · 任务：{{ job_name }}{% endif %}{% if job_id %} · 编号：{{ job_id }}{% endif %} · {{ datetime }}
     </div>
   </div>
 </div>

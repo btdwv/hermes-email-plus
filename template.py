@@ -13,6 +13,7 @@ and drives both the subject icon and the default template choice.
 from __future__ import annotations
 
 import html as _html
+import importlib.util as _importlib_util
 import logging
 import os
 import re
@@ -38,8 +39,78 @@ STATUS_TITLES = {
     STATUS_FAILED: "任务失败",
     STATUS_UNKNOWN: "通知",
 }
+DEFAULT_FOOTER_TEXT = "由 Hermes Agent 发送"
 
 TEMPLATE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+_SETTINGS_MODULE_CACHE: Any = None
+
+
+def _load_settings_module():
+    """Load the sibling settings module (package import first, file path fallback)."""
+    global _SETTINGS_MODULE_CACHE
+    if _SETTINGS_MODULE_CACHE is not None:
+        return _SETTINGS_MODULE_CACHE
+    module = None
+    try:
+        from . import settings as module  # type: ignore
+    except Exception:
+        module = None
+    if module is None:
+        try:
+            path = Path(__file__).with_name("settings.py")
+            spec = _importlib_util.spec_from_file_location("email_plus_template_settings", path)
+            if spec is not None and spec.loader is not None:
+                module = _importlib_util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+        except Exception:
+            module = None
+    _SETTINGS_MODULE_CACHE = module
+    return module
+
+
+def style_from_settings(settings: Optional[dict] = None) -> dict[str, Any]:
+    """Resolve icons, titles, link labels and footer text from a settings dict.
+
+    Missing keys fall back to the built-in defaults, so callers may pass a
+    partial dict (or none at all) without losing the standard look.
+    """
+    data = settings if isinstance(settings, dict) else {}
+
+    def _text(key: str, default: str, *, empty_ok: bool = False) -> str:
+        value = data.get(key)
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if cleaned or empty_ok:
+                return cleaned
+            return default
+        return default
+
+    try:
+        label_max = int(data.get("link_label_max", _LINK_LABEL_MAX))
+    except (TypeError, ValueError):
+        label_max = _LINK_LABEL_MAX
+    if not 4 <= label_max <= 120:
+        label_max = _LINK_LABEL_MAX
+    icons = {
+        STATUS_SUCCESS: _text("success_icon", STATUS_ICONS[STATUS_SUCCESS], empty_ok=True),
+        STATUS_FAILED: _text("failed_icon", STATUS_ICONS[STATUS_FAILED], empty_ok=True),
+        STATUS_UNKNOWN: "",
+    }
+    titles = {
+        STATUS_SUCCESS: _text("success_title", STATUS_TITLES[STATUS_SUCCESS]),
+        STATUS_FAILED: _text("failed_title", STATUS_TITLES[STATUS_FAILED]),
+        STATUS_UNKNOWN: _text("default_title", STATUS_TITLES[STATUS_UNKNOWN]),
+    }
+    return {
+        "icons": icons,
+        "titles": titles,
+        "prompt_label": _text("link_prompt_label", LINK_LABEL_PROMPT),
+        "default_label": _text("link_default_label", LINK_LABEL_DEFAULT),
+        "label_max": label_max,
+        "footer_text": _text("footer_text", DEFAULT_FOOTER_TEXT, empty_ok=True),
+    }
 
 # Leading "[[subject: ...]]" / "[[template: ...]]" lines on an outgoing body.
 _MARKER_RE = re.compile(
@@ -260,40 +331,45 @@ def _split_url_trailing(url: str) -> tuple[str, str]:
     return url, "".join(reversed(trailing))
 
 
-def link_base_label(url: str) -> str:
+def link_base_label(url: str, settings: Optional[dict] = None) -> str:
     """Short display label for one bare URL.
 
     ``hermes://`` deep links read as a prompt-link action; http(s) pages use the
     decoded last path segment when it looks like a file name; everything else
-    falls back to a generic label.
+    falls back to a generic label. Labels and the length cap follow *settings*.
     """
+    style = style_from_settings(settings)
+    prompt_label = style["prompt_label"]
+    default_label = style["default_label"]
+    label_max = style["label_max"]
     raw = str(url or "")
     try:
         parts = urlsplit(raw)
         scheme = parts.scheme.lower()
     except Exception:
-        return LINK_LABEL_DEFAULT
+        return default_label
     if scheme == "hermes":
-        return LINK_LABEL_PROMPT
+        return prompt_label
     if scheme not in ("http", "https"):
-        return LINK_LABEL_DEFAULT
+        return default_label
     segment = unquote(parts.path.rstrip("/").rsplit("/", 1)[-1])
     if not segment or "." not in segment:
-        return LINK_LABEL_DEFAULT
-    if len(segment) > _LINK_LABEL_MAX:
-        segment = segment[: _LINK_LABEL_MAX - 1] + "…"
+        return default_label
+    if len(segment) > label_max:
+        segment = segment[: max(1, label_max - 1)] + "…"
     return segment
 
 
 class LinkLabeler:
     """Label bare URLs of one email body; repeated labels get a running number."""
 
-    def __init__(self, urls: Iterable[str] = ()):
-        self._counts = Counter(link_base_label(url) for url in urls)
+    def __init__(self, urls: Iterable[str] = (), settings: Optional[dict] = None):
+        self._settings = settings
+        self._counts = Counter(link_base_label(url, settings) for url in urls)
         self._seen: Counter = Counter()
 
     def label(self, url: str) -> str:
-        base = link_base_label(url)
+        base = link_base_label(url, self._settings)
         if self._counts.get(base, 0) > 1:
             self._seen[base] += 1
             return f"{base} {self._seen[base]}"
@@ -360,10 +436,10 @@ def _escape_md_label(label: str) -> str:
     return re.sub(r"([\\\[\]()*_`<>])", r"\\\1", label)
 
 
-def _linkify_markdown(text: str) -> str:
+def _linkify_markdown(text: str, settings: Optional[dict] = None) -> str:
     """Turn bare URLs into Markdown links with short display text."""
     source = str(text or "")
-    labeler = LinkLabeler(_bare_urls(source))
+    labeler = LinkLabeler(_bare_urls(source), settings)
 
     def _replace(url: str, trailing: str) -> str:
         return f"[{_escape_md_label(labeler.label(url))}]({url}){trailing}"
@@ -376,11 +452,11 @@ def _neutralize_raw_html(text: str) -> str:
     return re.sub(r"<(?=[A-Za-z/!?])", "&lt;", text)
 
 
-def markdown_to_html(text: str) -> str:
+def markdown_to_html(text: str, settings: Optional[dict] = None) -> str:
     """Render Markdown to sanitized inline-styled HTML (tables, code, links)."""
     import markdown as _markdown  # lazy: optional dependency
 
-    prepared = _linkify_markdown(str(text or "").replace("\r\n", "\n").replace("\r", "\n"))
+    prepared = _linkify_markdown(str(text or "").replace("\r\n", "\n").replace("\r", "\n"), settings)
     prepared = _neutralize_raw_html(prepared)
     converter = _markdown.Markdown(
         extensions=["tables", "fenced_code", "nl2br", "sane_lists"],
@@ -448,65 +524,96 @@ def select_template(explicit: str, status: str, dirs: list[Path]) -> Optional[Pa
     return None
 
 
-def render_with_template(path: Path, context: dict[str, Any]) -> Optional[str]:
+def _record_render(entry: dict[str, Any]) -> None:
+    """Best-effort append to the render log; never breaks an outgoing mail."""
+    mod = _load_settings_module()
+    if mod is None:
+        return
+    try:
+        mod.record_render(entry)
+    except Exception:
+        pass
+
+
+def template_source_label(path: Path) -> str:
+    """Human label for where a template file came from."""
+    home: Optional[Path] = None
+    mod = _load_settings_module()
+    if mod is not None:
+        try:
+            home = Path(mod.hermes_home())
+        except Exception:
+            home = None
+    if home is None:
+        env = os.environ.get("HERMES_HOME", "").strip()
+        home = Path(env) if env else Path.home() / ".hermes"
+    try:
+        if path.parent == home / "email-templates":
+            return "用户模板"
+        if path.parent == Path(__file__).resolve().parent / "templates":
+            return "内置模板"
+    except Exception:
+        pass
+    return "额外目录"
+
+
+def _jinja_env(loader=None):
+    from jinja2.sandbox import SandboxedEnvironment
+    kwargs: dict[str, Any] = {"autoescape": True}
+    if loader is not None:
+        kwargs["loader"] = loader
+    return SandboxedEnvironment(**kwargs)
+
+
+def render_with_template_detail(path: Path, context: dict[str, Any]) -> tuple[Optional[str], str]:
+    """Render a template file; returns (html, error) instead of only logging."""
     try:
         from jinja2 import FileSystemLoader
-        from jinja2.sandbox import SandboxedEnvironment
     except Exception:
         logger.debug("[EmailTemplate] jinja2 unavailable; using fallback renderer")
-        return None
+        return None, "jinja2 不可用"
     try:
-        env = SandboxedEnvironment(
-            loader=FileSystemLoader(str(path.parent)),
-            autoescape=True,
-        )
+        env = _jinja_env(FileSystemLoader(str(path.parent)))
         template = env.get_template(path.name)
-        return template.render(**context)
+        return template.render(**context), ""
     except Exception as exc:
         logger.warning("[EmailTemplate] template %s failed: %s", path.name, exc)
-        return None
+        return None, f"模板 {path.name} 渲染失败：{type(exc).__name__}: {exc}"
 
 
-def render_email_html(
+def render_with_template(path: Path, context: dict[str, Any]) -> Optional[str]:
+    html, _error = render_with_template_detail(path, context)
+    return html
+
+
+def build_render_context(
     text: str,
     *,
-    template_name: str = "",
     status: str = STATUS_UNKNOWN,
     subject: str = "",
     job_name: str = "",
     job_id: str = "",
-    template_dir: Optional[str] = None,
-    fallback: Optional[Callable[[str], str]] = None,
-) -> str:
-    """Render the outbound body through the best matching template.
-
-    Any failure (missing template engine, broken template, invalid name) falls
-    back to *fallback* so mail still goes out.
-    """
+    settings: Optional[dict] = None,
+    template_name: str = "",
+) -> tuple[Optional[dict[str, Any]], str]:
+    """Build the template variables; returns (context, error)."""
     if status not in STATUS_ICONS:
         status = STATUS_UNKNOWN
+    style = style_from_settings(settings)
     # The cron wrapper (header/footer) is chrome; render only the payload inside it.
     payload, wrapped = cron_payload(text)
     source = payload if wrapped else str(text or "")
     try:
-        content_html = markdown_to_html(source)
+        content_html = markdown_to_html(source, settings)
     except Exception as exc:
         logger.warning("[EmailTemplate] markdown render failed: %s", exc)
-        content_html = None
-    if content_html is None:
-        return _fallback(fallback, text)
-
-    dirs = template_dirs(template_dir)
-    path = select_template(template_name, status, dirs)
-    if path is None:
-        return _fallback(fallback, text)
-
+        return None, f"正文渲染失败：{exc}"
     now = _now()
-    icon = STATUS_ICONS.get(status, "")
+    icon = style["icons"].get(status, "")
     if status == STATUS_UNKNOWN:
-        title = subject.strip() or STATUS_TITLES[STATUS_UNKNOWN]
+        title = subject.strip() or style["titles"][STATUS_UNKNOWN]
     else:
-        title = STATUS_TITLES[status]
+        title = style["titles"][status]
     context = {
         "content": _safe_markup(content_html),
         "content_text": source,
@@ -520,13 +627,86 @@ def render_email_html(
         "date": now.strftime("%Y-%m-%d"),
         "datetime": now.strftime("%Y-%m-%d %H:%M"),
         "time": now.strftime("%H:%M"),
-        "template_name": path.stem,
+        "template_name": template_name,
+        "footer_text": style["footer_text"],
     }
-    rendered = render_with_template(path, context)
-    if not rendered:
+    return context, ""
+
+
+def render_email_html(
+    text: str,
+    *,
+    template_name: str = "",
+    status: str = STATUS_UNKNOWN,
+    subject: str = "",
+    job_name: str = "",
+    job_id: str = "",
+    template_dir: Optional[str] = None,
+    fallback: Optional[Callable[[str], str]] = None,
+    settings: Optional[dict] = None,
+    log: bool = True,
+) -> str:
+    """Render the outbound body through the best matching template.
+
+    Any failure (missing template engine, broken template, invalid name) falls
+    back to *fallback* so mail still goes out. *settings* drives icons, titles,
+    link labels and footer text; *log* records the outcome in the render log.
+    """
+    requested = clean_template_name(template_name)
+    effective_status = status if status in STATUS_ICONS else STATUS_UNKNOWN
+    record = {"subject": subject or "", "requested": requested, "status": effective_status,
+              "job_id": job_id or ""}
+    context, error = build_render_context(
+        text, status=status, subject=subject, job_name=job_name, job_id=job_id,
+        settings=settings, template_name=requested)
+    if context is None:
+        if log:
+            _record_render({**record, "ok": False, "used": "", "source": "", "error": error})
         return _fallback(fallback, text)
-    logger.info("[EmailTemplate] rendered with %s (status=%s)", path.name, status)
+
+    dirs = template_dirs(template_dir)
+    path = select_template(template_name, context["status"], dirs)
+    if path is None:
+        if log:
+            _record_render({**record, "ok": False, "used": "", "source": "", "error": "找不到可用模板"})
+        return _fallback(fallback, text)
+
+    context["template_name"] = path.stem
+    rendered, err = render_with_template_detail(path, context)
+    if not rendered:
+        if log:
+            _record_render({**record, "ok": False, "used": path.name,
+                            "source": template_source_label(path), "error": err or "模板渲染失败"})
+        return _fallback(fallback, text)
+    if log:
+        _record_render({**record, "ok": True, "used": path.name,
+                        "source": template_source_label(path), "error": ""})
+    logger.info("[EmailTemplate] rendered with %s (status=%s)", path.name, context["status"])
     return rendered
+
+
+def render_email_html_source(
+    html_source: str,
+    text: str,
+    *,
+    template_name: str = "",
+    status: str = STATUS_UNKNOWN,
+    subject: str = "",
+    job_name: str = "",
+    job_id: str = "",
+    settings: Optional[dict] = None,
+) -> tuple[Optional[str], str]:
+    """Render an in-memory template string (preview for unsaved edits)."""
+    context, error = build_render_context(
+        text, status=status, subject=subject, job_name=job_name, job_id=job_id,
+        settings=settings, template_name=clean_template_name(template_name))
+    if context is None:
+        return None, error
+    try:
+        env = _jinja_env()
+        return env.from_string(str(html_source or "")).render(**context), ""
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
 
 
 def _safe_markup(value: str):
@@ -563,10 +743,10 @@ def plain_text_urls(text: str) -> list[str]:
     return urls
 
 
-def simple_html_body(text: str) -> str:
+def simple_html_body(text: str, settings: Optional[dict] = None) -> str:
     """Legacy single-style renderer (escaped lines, linkified URLs)."""
     raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
-    labeler = LinkLabeler(plain_text_urls(raw))
+    labeler = LinkLabeler(plain_text_urls(raw), settings)
 
     def _linkify(line: str) -> str:
         out: list[str] = []

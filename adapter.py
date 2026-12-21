@@ -82,6 +82,63 @@ def _load_template_module():
 _template = _load_template_module()
 
 
+def _load_settings_module():
+    """Load the sibling settings module (package import first, file path fallback)."""
+    try:
+        from . import settings as module  # type: ignore
+        return module
+    except Exception:
+        pass
+    try:
+        path = Path(__file__).with_name("settings.py")
+        spec = _importlib_util.spec_from_file_location("email_plus_settings", path)
+        if spec is None or spec.loader is None:
+            return None
+        module = _importlib_util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception:
+        logger.warning("[EmailPlus] settings module unavailable; using defaults", exc_info=True)
+        return None
+
+
+_settings_module = _load_settings_module()
+
+
+def _live_settings() -> dict:
+    """Current plugin settings from config.yaml (re-read on every send)."""
+    if _settings_module is not None:
+        try:
+            data = _settings_module.load_settings()
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            logger.debug("[EmailPlus] settings read failed; using defaults", exc_info=True)
+    return {}
+
+
+def _record_render(entry: dict) -> None:
+    if _settings_module is None:
+        return
+    try:
+        _settings_module.record_render(entry)
+    except Exception:
+        pass
+
+
+def _icons_from(settings: Optional[dict]) -> Optional[dict]:
+    """Status icons from settings when either key is present, else None (built-ins)."""
+    if not isinstance(settings, dict):
+        return None
+    if "success_icon" not in settings and "failed_icon" not in settings:
+        return None
+    fallback = SUBJECT_STATUS_ICONS
+    return {
+        "success": str(settings.get("success_icon", fallback["success"]) or ""),
+        "failed": str(settings.get("failed_icon", fallback["failed"]) or ""),
+    }
+
+
 def clean_template_name(value: Any) -> str:
     if _template is not None:
         try:
@@ -154,11 +211,11 @@ def _plain_urls_for_labels(text: str) -> list[str]:
     return urls
 
 
-def _labeler_for(text: str):
+def _labeler_for(text: str, settings: Optional[dict] = None):
     """Short-label assigner for the bare URLs in *text* (identity when unavailable)."""
     if _template is not None and hasattr(_template, "LinkLabeler"):
         try:
-            labeler = _template.LinkLabeler(_plain_urls_for_labels(text))
+            labeler = _template.LinkLabeler(_plain_urls_for_labels(text), settings)
             return labeler.label
         except Exception:
             logger.debug("[EmailPlus] link labels unavailable; showing raw URLs", exc_info=True)
@@ -184,10 +241,10 @@ def _linkify_line(line: str, label_for=None) -> str:
     return "".join(out)
 
 
-def render_html_body(text: str) -> str:
+def render_html_body(text: str, settings: Optional[dict] = None) -> str:
     """Render the outbound plain-text body as HTML; links stay clickable."""
     raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
-    label_for = _labeler_for(raw)
+    label_for = _labeler_for(raw, settings)
     body = "<br>".join(_linkify_line(line, label_for) for line in raw.split("\n"))
     return (
         '<div style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Arial,sans-serif;'
@@ -198,6 +255,8 @@ def render_html_body(text: str) -> str:
 def render_body_html(body: str, ctx: Optional[dict] = None) -> str:
     """Render the HTML alternative: template-driven, falling back to the inline style."""
     context = ctx if ctx is not None else _current_render_ctx()
+    settings = context.get("settings") if isinstance(context.get("settings"), dict) else None
+    log_renders = bool(context.get("log", True))
     if _template is not None:
         try:
             return _template.render_email_html(
@@ -208,12 +267,28 @@ def render_body_html(body: str, ctx: Optional[dict] = None) -> str:
                 job_name=str(context.get("job_name") or ""),
                 job_id=str(context.get("job_id") or ""),
                 template_dir=str(context.get("template_dir") or "") or None,
-                fallback=render_html_body,
+                fallback=lambda text: render_html_body(text, settings),
+                settings=settings,
+                log=log_renders,
             )
         except Exception:
             logger.warning("[EmailPlus] template render failed; using inline renderer",
                            exc_info=True)
-    return render_html_body(body)
+            if log_renders:
+                _record_render({"subject": str(context.get("subject") or ""),
+                            "requested": str(context.get("template") or ""),
+                            "status": str(context.get("status") or "unknown"),
+                            "job_id": str(context.get("job_id") or ""),
+                            "ok": False, "used": "", "source": "",
+                            "error": "模板渲染异常，退回内置样式"})
+    elif log_renders:
+        _record_render({"subject": str(context.get("subject") or ""),
+                        "requested": str(context.get("template") or ""),
+                        "status": str(context.get("status") or "unknown"),
+                        "job_id": str(context.get("job_id") or ""),
+                        "ok": False, "used": "", "source": "",
+                        "error": "模板模块不可用，退回内置样式"})
+    return render_html_body(body, settings)
 
 
 def build_alternative_body(body: str):
@@ -323,7 +398,8 @@ def _cron_status(content: str) -> str:
 
 
 def resolve_cron_info(template: str, *, content: str,
-                      metadata: Optional[dict]) -> Optional[dict]:
+                      metadata: Optional[dict],
+                      icons: Optional[dict] = None) -> Optional[dict]:
     """Resolve cron delivery facts: name, job, status, icon, subject."""
     job_id = str((metadata or {}).get("job_id") or "").strip()
     job = _cron_job(job_id)
@@ -345,7 +421,7 @@ def resolve_cron_info(template: str, *, content: str,
     if not name:
         return None
     status = _cron_status(content)
-    icon = SUBJECT_STATUS_ICONS.get(status, "")
+    icon = (icons or SUBJECT_STATUS_ICONS).get(status, "")
     custom = str((job or {}).get("email_subject") or "").strip()
     chosen = custom or template
     subject = format_subject(chosen, name=name, job_id=job_id, date=_hermes_date(), icon=icon)
@@ -356,9 +432,10 @@ def resolve_cron_info(template: str, *, content: str,
             "status": status, "icon": icon}
 
 
-def resolve_subject(template: str, *, content: str, metadata: Optional[dict]) -> Optional[str]:
+def resolve_subject(template: str, *, content: str, metadata: Optional[dict],
+                    icons: Optional[dict] = None) -> Optional[str]:
     """Return a subject for cron-shaped sends, or None to keep bundled behaviour."""
-    info = resolve_cron_info(template, content=content, metadata=metadata)
+    info = resolve_cron_info(template, content=content, metadata=metadata, icons=icons)
     return info["subject"] if info else None
 
 
@@ -384,19 +461,46 @@ class EmailPlusAdapter(email_base.EmailAdapter):
     """Bundled Email adapter; cron deliveries get their job-derived Subject."""
 
     def __init__(self, config, subject_template: str = DEFAULT_SUBJECT_TEMPLATE,
-                 default_template: str = "", template_dir: str = ""):
+                 default_template: str = "", template_dir: str = "",
+                 settings_provider=None, log_renders: bool = True):
         super().__init__(config)
         self._subject_template = str(subject_template or DEFAULT_SUBJECT_TEMPLATE)
         self._default_template = clean_template_name(default_template)
         self._template_dir = str(template_dir or "")
+        # Optional callable returning the current settings dict; when set, every
+        # send reads it so config edits apply without reloading the plugin.
+        self._settings_provider = settings_provider
+        # The compatibility probe renders throwaway mails; keep them out of the log.
+        self._log_renders = bool(log_renders)
         # chat_id -> last custom-subject mail (subject, message_id, status, template).
         # Cron delivers attachments as separate adapter calls without job metadata;
         # the follow-up attachment mail reuses this subject and threads under it.
         self._recent_subjects: dict[str, dict[str, Any]] = {}
         self._recent_subject_ttl = 180.0
 
+    def _settings(self) -> dict:
+        """Effective settings: live config when a provider is set, else constructor values."""
+        if self._settings_provider is not None:
+            try:
+                data = self._settings_provider()
+                if isinstance(data, dict) and data:
+                    return data
+            except Exception:
+                logger.debug("[EmailPlus] live settings unavailable", exc_info=True)
+        return {"subject_template": self._subject_template,
+                "template": self._default_template,
+                "template_dir": self._template_dir}
+
+    @staticmethod
+    def _settings_parts(settings: dict) -> tuple[str, str, str, Optional[dict]]:
+        subject_template = str(settings.get("subject_template") or DEFAULT_SUBJECT_TEMPLATE)
+        default_template = clean_template_name(settings.get("template"))
+        template_dir = str(settings.get("template_dir") or "")
+        return subject_template, default_template, template_dir, _icons_from(settings)
+
     def _subject_for(self, content: str, metadata: Optional[dict]) -> Optional[str]:
-        return resolve_subject(self._subject_template, content=content or "", metadata=metadata)
+        subject_template, _default, _dir, icons = self._settings_parts(self._settings())
+        return resolve_subject(subject_template, content=content or "", metadata=metadata, icons=icons)
 
     def _remember_subject(self, chat_id: str, subject: str, message_id: Optional[str],
                           ctx: Optional[dict] = None) -> None:
@@ -426,51 +530,60 @@ class EmailPlusAdapter(email_base.EmailAdapter):
         return isinstance(metadata, dict) and ("notify" in metadata or "job_id" in metadata)
 
     def _render_context(self, *, subject: Optional[str], template: str, status: str,
-                        job_name: str = "", job_id: str = "") -> dict:
-        return {"subject": subject or "", "template": template or self._default_template,
+                        job_name: str = "", job_id: str = "",
+                        settings: Optional[dict] = None) -> dict:
+        st = settings if isinstance(settings, dict) else self._settings()
+        _subject_t, default_template, template_dir, _icons = self._settings_parts(st)
+        return {"subject": subject or "", "template": template or default_template,
                 "status": status, "job_name": job_name, "job_id": job_id,
-                "template_dir": self._template_dir}
+                "template_dir": template_dir, "settings": st,
+                "log": self._log_renders}
 
     def _delivery_context(self, content: str, metadata: Optional[dict]) -> tuple[dict, str]:
         """Strip markers and resolve (render context, body) for a text send."""
+        st = self._settings()
+        subject_template, default_template, _dir, icons = self._settings_parts(st)
         marker_subject, marker_template, body = extract_markers(content or "")
-        info = resolve_cron_info(self._subject_template, content=body, metadata=metadata)
+        info = resolve_cron_info(subject_template, content=body, metadata=metadata, icons=icons)
         if info:
             subject = marker_subject or info["subject"]
             job = info.get("job") or {}
             template = (marker_template or clean_template_name(job.get("email_template"))
-                        or self._default_template)
+                        or default_template)
             ctx = self._render_context(subject=subject, template=template,
                                        status=info["status"], job_name=info.get("name") or "",
-                                       job_id=info.get("job_id") or "")
+                                       job_id=info.get("job_id") or "", settings=st)
             return ctx, body
         ctx = self._render_context(subject=marker_subject, template=marker_template or "",
-                                   status="unknown")
+                                   status="unknown", settings=st)
         return ctx, body
 
     def _media_context(self, chat_id: str, content: str,
                        metadata: Optional[dict]) -> tuple[Optional[dict], str, Optional[str]]:
         """Resolve render context for an attachment-bearing send (no cron body to inspect)."""
+        st = self._settings()
+        subject_template, default_template, _dir, icons = self._settings_parts(st)
         marker_subject, marker_template, body = extract_markers(content or "")
-        info = resolve_cron_info(self._subject_template, content=body, metadata=metadata)
+        info = resolve_cron_info(subject_template, content=body, metadata=metadata, icons=icons)
         if info:
             job = info.get("job") or {}
             template = (marker_template or clean_template_name(job.get("email_template"))
-                        or self._default_template)
+                        or default_template)
             ctx = self._render_context(subject=marker_subject or info["subject"], template=template,
                                        status=info["status"], job_name=info.get("name") or "",
-                                       job_id=info.get("job_id") or "")
+                                       job_id=info.get("job_id") or "", settings=st)
             return ctx, body, None
         if marker_subject or marker_template:
             ctx = self._render_context(subject=marker_subject, template=marker_template or "",
-                                       status="unknown")
+                                       status="unknown", settings=st)
             return ctx, body, None
         if self._cache_allowed(metadata):
             cached = self._cached_subject(chat_id)
             if cached:
                 ctx = self._render_context(subject=cached["subject"],
                                            template=cached.get("template") or "",
-                                           status=cached.get("status", "unknown"))
+                                           status=cached.get("status", "unknown"),
+                                           settings=st)
                 return ctx, body, cached.get("message_id")
         return None, body, None
 
@@ -629,7 +742,8 @@ def _attachable_paths(media_files) -> list[Path]:
     return paths
 
 
-def _make_standalone_send(template: str, default_template: str = "", template_dir: str = ""):
+def _make_standalone_send(template: str = DEFAULT_SUBJECT_TEMPLATE, default_template: str = "",
+                          template_dir: str = "", settings_provider=None):
     async def standalone_send(pconfig, chat_id, message, *, thread_id=None,
                               media_files=None, force_document=False):
         """Out-of-process cron delivery via SMTP, with the same subject resolution."""
@@ -647,22 +761,38 @@ def _make_standalone_send(template: str, default_template: str = "", template_di
         if not all([address, password, smtp_host]):
             return email_base.send_error(
                 "Email not configured (EMAIL_ADDRESS, EMAIL_PASSWORD, EMAIL_SMTP_HOST required)")
+        # Live settings win over the values captured when the plugin registered.
+        live = None
+        if settings_provider is not None:
+            try:
+                live = settings_provider()
+            except Exception:
+                live = None
+        if isinstance(live, dict) and live:
+            subject_template, default_template_now, template_dir_now, icons = \
+                EmailPlusAdapter._settings_parts(live)
+        else:
+            live = None
+            subject_template = str(template or DEFAULT_SUBJECT_TEMPLATE)
+            default_template_now = clean_template_name(default_template)
+            template_dir_now = str(template_dir or "")
+            icons = None
         try:
             marker_subject, marker_template, body = extract_markers(message or "")
-            info = resolve_cron_info(template, content=body, metadata=None)
+            info = resolve_cron_info(subject_template, content=body, metadata=None, icons=icons)
             if info:
                 subject = marker_subject or info["subject"]
                 job = info.get("job") or {}
                 ctx = {"subject": subject or "", "status": info["status"],
                        "job_name": info.get("name") or "", "job_id": info.get("job_id") or "",
                        "template": (marker_template or clean_template_name(job.get("email_template"))
-                                    or clean_template_name(default_template)),
-                       "template_dir": str(template_dir or "")}
+                                    or default_template_now),
+                       "template_dir": template_dir_now, "settings": live}
             else:
                 subject = marker_subject or email_base.t("platform.email.standalone_subject")
                 ctx = {"subject": subject or "", "status": "unknown", "job_name": "", "job_id": "",
-                       "template": marker_template or clean_template_name(default_template),
-                       "template_dir": str(template_dir or "")}
+                       "template": marker_template or default_template_now,
+                       "template_dir": template_dir_now, "settings": live}
             attachments = _attachable_paths(media_files)
             previous_ctx = _push_render_ctx(ctx)
             try:
@@ -767,7 +897,7 @@ async def _probe_async(template: str) -> bool:
         "smtp_host": "smtp.example.invalid",
         "imap_host": "imap.example.invalid",
     })
-    adapter = EmailPlusAdapter(config, subject_template=template)
+    adapter = EmailPlusAdapter(config, subject_template=template, log_renders=False)
     captured = []
     adapter._smtp_send = lambda msg: captured.append(msg)
 
@@ -835,7 +965,8 @@ async def _probe_async(template: str) -> bool:
     # Rendered body must keep text and never leak raw HTML (templates or legacy fallback).
     html_probe = render_body_html(
         "probe **bold**\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n<script>alert(1)</script>",
-        {"status": "success", "job_name": "compat-probe", "job_id": "p1", "subject": "probe"},
+        {"status": "success", "job_name": "compat-probe", "job_id": "p1", "subject": "probe",
+         "log": False},
     )
     if "probe" not in html_probe:
         raise RuntimeError("rendered HTML body lost its content")
@@ -902,12 +1033,14 @@ def register(ctx) -> None:
                      "keeping the bundled email adapter", detail)
         _alert(detail)
         return
-    standalone_send = _make_standalone_send(template, default_template, template_dir)
+    standalone_send = _make_standalone_send(template, default_template, template_dir,
+                                            settings_provider=_live_settings)
 
     def adapter_factory(config):
         return EmailPlusAdapter(config, subject_template=template,
-                                       default_template=default_template,
-                                       template_dir=template_dir)
+                                default_template=default_template,
+                                template_dir=template_dir,
+                                settings_provider=_live_settings)
 
     class _EmailRegistration:
         def register_platform(self, **fields):

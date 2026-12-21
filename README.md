@@ -31,10 +31,29 @@
 - 模板目录：`$HERMES_HOME/email-templates/<名字>.html`（本机即 `/opt/data/email-templates/`）；插件自带后备模板在 `templates/`：`default.html`、`job-success.html`、`job-failed.html`。同名时用户目录优先。
 - 选模板顺序：正文开头 `[[template: 名字]]` → 任务的 `email_template` 字段 → 插件设置 `template` → 按状态自动选（成功 `job-success`、失败 `job-failed`、其余 `default`）→ 内置单一样式兜底。
 - 模板语法：Jinja2（沙箱 + 自动转义）；正文先转 Markdown 再经白名单消毒和内联样式注入，只有白名单标签和 `http`/`https`/`mailto`/`hermes` 链接能留下。
-- 可用变量：`content`（正文 HTML）、`content_text`、`subject`、`title`（任务成功/任务失败/通知）、`status`、`icon`、`job_name`/`name`、`job_id`、`date`、`datetime`、`time`、`template_name`。
+- 可用变量：`content`（正文 HTML）、`content_text`、`subject`、`title`（任务成功/任务失败/通知）、`status`、`icon`、`job_name`/`name`、`job_id`、`date`、`datetime`、`time`、`template_name`、`footer_text`（页脚署名，来自设置项 `footer_text`；自带模板的页脚用它）。
 - 定时邮件的页头、页脚（`Cronjob Response:` 与「To stop or manage this job」）不进 HTML 正文，由模板展示任务名与时间；纯文本版保持原样。
-- 插件设置项（都在 `plugins.entries.email-plus.settings` 下）：`subject_template`、`template`（全局默认模板名）、`template_dir`（额外模板目录）。
+- 插件设置项（都在 `plugins.entries.email-plus.settings` 下）：`subject_template`、`template`（全局默认模板名）、`template_dir`（额外模板目录）、`success_icon`、`failed_icon`、`success_title`、`failed_title`、`default_title`、`link_prompt_label`、`link_default_label`、`link_label_max`、`footer_text`。设置在每次发信时重新读取，保存后下一封邮件生效，不用重载插件；值等于默认值时对应键会从配置里移除。
 - 作者指南与预览脚本：技能 `email-templates`。
+
+## 桌面端配置页
+
+插件包带一个桌面端页面（`desktop/plugin.js`）和一个后台接口（`dashboard/plugin_api.py`，挂载在 `/api/plugins/email-plus/`）：
+
+- 入口：Hermes 桌面应用侧栏「Email Plus」，或 设置 ▸ 插件 ▸ Email Plus；命令面板搜「Email Plus」也能打开。
+- 模板：列表（用户模板 / 内置模板 / 额外目录，标明是否覆盖内置）、从当前模板复制新建、上传 HTML、在线编辑、保存（旧版自动备份到 `$HERMES_HOME/backups/email-templates-<名字>.html.bak-<日期>`）、下载、删除用户模板（先备份）、语法与规范检查（Jinja2 语法错误定位行号；提醒 `<style>` 块、脚本、外部资源、缺少 `{{ content }}`）、三状态预览（普通 / 成功 / 失败，桌面宽度与手机宽度切换，编辑时自动刷新）。
+- 渲染设置：上列全部设置项的表单，保存后热生效，可一键恢复默认。
+- 定时任务：列出全部任务，逐个设置 `email_template`（留空跟随全局）与 `email_subject`（留空用全局标题模板），写回 `$HERMES_HOME/cron/jobs.json`。
+- 最近渲染：最近 50 次外发的记录（时间、主题、所用模板与来源、是否退回内置样式及原因），存放在 `$HERMES_HOME/plugin-data/email-plus/render-log.json`。
+- 测试发信：填写收件人（留空发给自己）、主题、模板、状态和正文，按真实渲染路径发一封测试邮件。
+
+后台接口（都需要 Hermes 桌面端的登录态，由 `ctx.rest` 自动带上）：`GET/PUT /settings`、`GET/POST/PUT/DELETE /templates`、`POST /templates/upload`、`POST /templates/validate`、`POST /templates/{name}/preview`、`POST /test-send`、`GET /cron-jobs`、`PUT /cron-jobs/{job_id}`、`GET /renders`、`GET /health`。
+
+部署说明：
+
+- 桌面端连接远端后端时，`desktop/plugin.js` 不会自动同步，要手动放到桌面机 `<Hermes 数据目录>/desktop-plugins/email-plus/plugin.js`（Windows 即 `C:\Users\<用户>\AppData\Local\hermes\desktop-plugins\email-plus\plugin.js`）。改文件后桌面端几秒内热加载，也可在命令面板执行 **Reload desktop plugins**。
+- 后台接口由网关进程的仪表盘服务（默认 9119 端口）在首次请求时自动热挂载，不需要重启服务；插件必须在 `plugins.enabled` 里启用。
+- 如果桌面端把统一插件包的 `desktop/` 半自动拷进后台宿主的 `desktop-plugins/`（本机桌面模式会这样），远端桌面机仍需上面那份手动副本。
 
 ## 兼容性自检与自动回退
 
@@ -61,12 +80,13 @@ HERMES_HOME=/opt/data /opt/hermes/bin/hermes plugins disable email-plus
 ## 验证
 
 ```sh
-cd /opt/hermes && HERMES_HOME=/opt/data /opt/hermes/.venv/bin/python \
-  /opt/data/plugins/email-plus/tests/test_email_plus.py
+cd /opt/data/plugins/email-plus
+HERMES_HOME=/opt/data /opt/hermes/.venv/bin/python tests/test_email_plus.py
+HERMES_HOME=/opt/data /opt/hermes/.venv/bin/python tests/test_email_plus_studio.py
 HERMES_HOME=/opt/data /opt/hermes/bin/hermes plugins doctor /opt/data/plugins/email-plus
 ```
 
-单元测试覆盖：任务编号取标题、正文首行回落、非定时邮件不变、任务级标题覆盖、模板占位符、换行清理、中文标题编码、注册字段保留、独立发送路径、主题标记（两路发送）、模板标记与任务模板字段、状态识别与状态图标、HTML 正文渲染与链接化、Markdown 表格代码与消毒、模板变量、坏模板回退、纯文本+HTML 双版本 MIME、附件沿用标题并线程归组、附件 MIME 类型与中文文件名、最近主题缓存仅限定时媒体、图片附件、独立发送带附件、自检、自检失败回退与告警、告警去重、插件设置传递。
+- 单元测试覆盖：任务编号取标题、正文首行回落、非定时邮件不变、任务级标题覆盖、模板占位符、换行清理、中文标题编码、注册字段保留、独立发送路径、主题标记（两路发送）、模板标记与任务模板字段、状态识别与状态图标、HTML 正文渲染与链接化、Markdown 表格代码与消毒、模板变量、坏模板回退、纯文本+HTML 双版本 MIME、附件沿用标题并线程归组、附件 MIME 类型与中文文件名、最近主题缓存仅限定时媒体、图片附件、独立发送带附件、自检、自检失败回退与告警、告警去重、插件设置传递；以及（studio 套）设置项校验与覆盖、热生效、图标/标题/链接文案/页脚自定义、模板列表与备份删除、语法检查与行号、上传与重名冲突、保存与未保存预览、渲染日志、后台接口（设置、模板 CRUD、预览、校验、任务覆盖、测试发信、渲染记录）。
 
 ## 已知边界
 

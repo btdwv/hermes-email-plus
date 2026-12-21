@@ -1,0 +1,9 @@
+{
+  "name": "email-plus",
+  "label": "Email Plus",
+  "description": "Outbound email templates and rendering settings: upload, edit, preview, test-send",
+  "icon": "Mail",
+  "version": "0.5.0",
+  "tab": {"hidden": true},
+  "api": "plugin_api.py"
+}

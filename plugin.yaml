@@ -1,7 +1,7 @@
 name: email-plus
 label: Email Plus
 kind: platform
-version: 0.4.1
+version: 0.5.0
 description: >
   Override the bundled Email gateway adapter so outbound mail gets real
   Subject headers (per-job subjects, [[subject: ...]] markers, status icons
@@ -9,9 +9,13 @@ description: >
   thread, and templated HTML bodies: Markdown rendered to sanitized
   inline-styled HTML and wrapped in a Jinja2 template from
   <HERMES_HOME>/email-templates (status-aware default templates, explicit
-  [[template: ...]] or per-job email_template selection). Includes a startup
-  compatibility self-check that falls back to the bundled adapter on mismatch.
-  Keeps inbound parsing, replies, authorization, threading and TLS on the
-  bundled adapter.
+  [[template: ...]] or per-job email_template selection). Settings live under
+  plugins.entries.email-plus.settings and apply to the next send without a
+  reload. Ships a Desktop settings page (desktop/plugin.js) backed by
+  dashboard/plugin_api.py for template management, preview, test sends,
+  per-job overrides, the recent render log, and rendering settings.
+  Includes a startup compatibility self-check that falls back to the bundled
+  adapter on mismatch. Keeps inbound parsing, replies, authorization,
+  threading and TLS on the bundled adapter.
 author: local
 requires_hermes: ">=0.21"

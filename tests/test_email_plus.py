@@ -11,6 +11,7 @@ import asyncio
 import importlib.util
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -19,6 +20,11 @@ ROOT = Path(__file__).resolve().parents[1]
 _HERMES_SRC = os.environ.get("HERMES_SRC") or "/opt/hermes"
 if _HERMES_SRC not in sys.path:
     sys.path.insert(0, _HERMES_SRC)
+
+# Keep renders from the test suite out of the live render log (HERMES_HOME is
+# re-pointed at a throwaway directory; the bundled templates are still found
+# via the plugin directory).
+os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="email-plus-test-home-")
 
 from gateway.config import PlatformConfig  # noqa: E402
 from plugins.platforms.email import adapter as email_base  # noqa: E402
